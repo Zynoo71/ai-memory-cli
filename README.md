@@ -88,19 +88,13 @@ When `topics/*.md` diverges across machines:
    ```
    *(Make sure `~/.local/bin` is in your `PATH`.)*
 
-2. **Initialize your local memory repository:**
+2. **Create a PRIVATE remote repository** (on GitHub/GitLab/Gitee/CNB — **never make it public!**), then initialize, link, and sync in one command:
    ```bash
-   ai-memory init
+   ai-memory init --remote git@github.com:<your-user>/<your-private-memory-repo>.git
    ```
-   This creates `~/ai-memory` from the blank templates, makes an initial commit on `main`, locks `CORE.md`, and injects the managed block into your installed agents.
+   *(Or run `ai-memory init` first and link later with `ai-memory link <your-private-repo-url>`.)*
 
-3. **Create a PRIVATE remote repository** (e.g., on GitHub/GitLab/Gitee/CNB — **never make it public!**) and link it:
-   ```bash
-   git -C ~/ai-memory remote add origin git@github.com:<your-user>/<your-private-memory-repo>.git
-   ai-memory sync
-   ```
-
-4. **Check status:**
+3. **Check status:**
    ```bash
    ai-memory status
    ```
@@ -108,21 +102,19 @@ When `topics/*.md` diverges across machines:
 ### Adding a Second Machine
 
 ```bash
-# 1. Clone your PRIVATE memory repo first
-git clone git@github.com:<your-user>/<your-private-memory-repo>.git ~/ai-memory
-
-# 2. Install ai-memory-cli
 git clone https://github.com/Zynoo71/ai-memory-cli.git ~/Code/ai-memory-cli
 cd ~/Code/ai-memory-cli
 ./install.sh
+ai-memory init --remote git@github.com:<your-user>/<your-private-memory-repo>.git
 ```
-`install.sh` automatically detects the existing `~/ai-memory`, locks `CORE.md`, injects into installed agents on that machine, and starts background sync.
+`ai-memory init --remote` automatically clones your existing private repository, locks `CORE.md`, injects into installed agents on that machine, and syncs.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `ai-memory init [dir]` | Initialize a new memory repo (default `~/ai-memory`) or attach to an existing one without overwriting files |
+| `ai-memory init [dir] [--remote <url>]` | Initialize a new memory repo (default `~/ai-memory`), or clone/attach to an existing remote and sync immediately |
+| `ai-memory link <url> [--no-sync]` | Bind or update the `origin` remote of your memory repo and sync |
 | `ai-memory sync` | Run sync manually (same as `memory-sync`) |
 | `ai-memory approve` | Resolve pending `topics/*.md` conflicts or review `proposals/CORE.md` (same as `memory-approve`) |
 | `ai-memory approve --edit` | Open `CORE.md` in `$EDITOR`, confirm diff, commit, lock, and sync |

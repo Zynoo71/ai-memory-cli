@@ -85,8 +85,13 @@ copy_if_absent() {
 usage() {
   cat <<'EOF'
 Usage:
-  ai-memory init [dir]      Initialize a private memory repository (default: ~/ai-memory)
-                            or attach to an already-cloned repository without overwriting files
+  ai-memory init [dir] [--remote <url>]
+                            Initialize a private memory repository (default: ~/ai-memory)
+                            or attach to an already-cloned repository without overwriting files.
+                            With --remote, links origin and runs the first sync automatically
+                            (also works when cloning an existing non-empty remote on a new machine).
+  ai-memory link <url> [--no-sync]
+                            Bind or update the origin remote of your memory repo and sync
   ai-memory sync [args]     Run memory-sync (inject, scan, commit, rebase/merge, push)
   ai-memory approve [args]  Run memory-approve (resolve conflicts or approve CORE.md proposals)
   ai-memory status          Show memory repo status, conflicts, and mounted agents
@@ -95,9 +100,57 @@ Usage:
 EOF
 }
 
+set_remote_origin() {
+  local mem_dir="$1"
+  local url="$2"
+  local cur=""
+  cur="$(git -C "$mem_dir" remote get-url origin 2>/dev/null || true)"
+  if [[ -z "$cur" ]]; then
+    git -C "$mem_dir" remote add origin "$url"
+    echo "Linked origin -> $url"
+  elif [[ "$cur" == "$url" ]]; then
+    echo "Origin already set to $url"
+  else
+    git -C "$mem_dir" remote set-url origin "$url"
+    echo "Updated origin: $cur -> $url"
+  fi
+}
+
 cmd_init() {
   load_config
-  local raw_dir="${1:-${AI_MEMORY_DIR:-$HOME/ai-memory}}"
+  local raw_dir=""
+  local remote_url=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --remote|-r)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          echo "ERROR: $1 requires a Git remote URL." >&2
+          exit 2
+        fi
+        remote_url="$2"
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        echo "Unknown option for init: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        if [[ -n "$raw_dir" ]]; then
+          echo "ERROR: unexpected extra argument '$1'." >&2
+          exit 2
+        fi
+        raw_dir="$1"
+        shift
+        ;;
+    esac
+  done
+
+  raw_dir="${raw_dir:-${AI_MEMORY_DIR:-$HOME/ai-memory}}"
   local mem_dir
   mem_dir="$(expand_tilde "$raw_dir")"
   local mem_disp
@@ -106,6 +159,19 @@ cmd_init() {
   if [[ ! -d "$TEMPLATES_DIR" ]]; then
     echo "ERROR: templates not found at $TEMPLATES_DIR. Please run install.sh first." >&2
     exit 1
+  fi
+
+  local created_repo=0
+  # If --remote is provided and target directory does not exist (or is empty),
+  # clone first so both empty (first machine) and non-empty (second machine) remotes work cleanly.
+  if [[ -n "$remote_url" && ! -d "$mem_dir/.git" ]]; then
+    if [[ ! -e "$mem_dir" || -z "$(ls -A "$mem_dir" 2>/dev/null)" ]]; then
+      git clone "$remote_url" "$mem_dir"
+      if ! git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$mem_dir" symbolic-ref HEAD refs/heads/main
+        created_repo=1
+      fi
+    fi
   fi
 
   mkdir -p "$mem_dir/topics" "$mem_dir/journal" "$mem_dir/proposals" "$CONFIG_DIR"
@@ -124,12 +190,15 @@ cmd_init() {
   fi
 
   # Initialize git repo if absent
-  local created_repo=0
   if [[ ! -d "$mem_dir/.git" ]]; then
     git -C "$mem_dir" init -b main
     created_repo=1
   else
     echo "Using existing Git repository at $mem_dir"
+  fi
+
+  if [[ -n "$remote_url" ]]; then
+    set_remote_origin "$mem_dir" "$remote_url"
   fi
 
   # Copy skeleton files without overwriting any existing user data
@@ -153,10 +222,12 @@ PY
   copy_if_absent "$TEMPLATES_DIR/gitignore" "$mem_dir/.gitignore" 644
   copy_if_absent "$TEMPLATES_DIR/proposals-README.md" "$mem_dir/proposals/README.md" 644
 
-  for tpl in "$TEMPLATES_DIR"/topics/*.md; do
-    [[ -f "$tpl" ]] || continue
-    copy_if_absent "$tpl" "$mem_dir/topics/$(basename "$tpl")" 644
-  done
+  if (( created_repo == 1 )); then
+    for tpl in "$TEMPLATES_DIR"/topics/*.md; do
+      [[ -f "$tpl" ]] || continue
+      copy_if_absent "$tpl" "$mem_dir/topics/$(basename "$tpl")" 644
+    done
+  fi
 
   # Create initial commit on freshly initialized repo (if git user identity is configured)
   if (( created_repo == 1 )) && ! git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -168,10 +239,14 @@ PY
     fi
   fi
 
-  # Lock L0 CORE.md and inject managed blocks into installed agents
+  # Lock L0 CORE.md and inject managed blocks (or full sync if --remote was provided)
   chmod 444 "$mem_dir/CORE.md"
   if [[ -x "$BIN_DIR/memory-sync" ]] && git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
-    "$BIN_DIR/memory-sync" --inject-only
+    if [[ -n "$remote_url" ]]; then
+      "$BIN_DIR/memory-sync"
+    else
+      "$BIN_DIR/memory-sync" --inject-only
+    fi
   fi
 
   echo ""
@@ -181,13 +256,54 @@ PY
     echo "Next steps (keep your memory repository PRIVATE!):"
     echo "  1. Create a new PRIVATE repository on GitHub / GitLab / Gitee / CNB."
     echo "  2. Link it and run your first sync:"
-    echo "       git -C \"$mem_dir\" remote add origin <your-private-repo-url>"
-    echo "       ai-memory sync"
+    echo "       ai-memory link <your-private-repo-url>"
   fi
   if [[ "$mem_dir" != "$HOME/ai-memory" ]]; then
     echo ""
     echo "NOTE: because you chose a custom directory, re-run install.sh --yes from ai-memory-cli"
     echo "      if you already installed the background daemon before init."
+  fi
+}
+
+cmd_link() {
+  load_config
+  local url=""
+  local do_sync=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --no-sync) do_sync=0; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*)
+        echo "Unknown option for link: $1" >&2
+        usage >&2
+        exit 2
+        ;;
+      *)
+        if [[ -n "$url" ]]; then
+          echo "ERROR: unexpected extra argument '$1'." >&2
+          exit 2
+        fi
+        url="$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "$url" ]]; then
+    echo "ERROR: usage: ai-memory link <git-remote-url> [--no-sync]" >&2
+    exit 2
+  fi
+
+  local mem_dir
+  mem_dir="$(expand_tilde "${AI_MEMORY_DIR:-$HOME/ai-memory}")"
+  if [[ ! -d "$mem_dir/.git" ]]; then
+    echo "ERROR: no Git repository found at $mem_dir. Run 'ai-memory init --remote $url' instead." >&2
+    exit 1
+  fi
+
+  set_remote_origin "$mem_dir" "$url"
+  if (( do_sync == 1 )) && [[ -x "$BIN_DIR/memory-sync" ]]; then
+    "$BIN_DIR/memory-sync"
   fi
 }
 
@@ -203,6 +319,10 @@ case "${1:-help}" in
   init)
     shift
     cmd_init "$@"
+    ;;
+  link)
+    shift
+    cmd_link "$@"
     ;;
   sync)
     shift

@@ -88,19 +88,13 @@
    ```
    *（请确保 `~/.local/bin` 已加入 `PATH`。）*
 
-2. **初始化你的本地记忆仓库：**
+2. **新建一个私有（Private）远端仓库**（GitHub / GitLab / Gitee / CNB 均可，**切勿设为公开！**），然后一条命令完成初始化、绑定并首次同步：
    ```bash
-   ai-memory init
+   ai-memory init --remote git@github.com:<你的用户名>/<你的私有记忆仓库>.git
    ```
-   该命令会从空白模板创建 `~/ai-memory`，在 `main` 分支建立初始提交，锁定 `CORE.md`，并把托管块注入到本机已安装的各 Agent 中。
+   *（也可以先执行 `ai-memory init`，之后再用 `ai-memory link <你的私有仓库地址>` 补绑或更换远端。）*
 
-3. **新建一个私有（Private）远端仓库**（GitHub / GitLab / Gitee / CNB 均可，**切勿设为公开！**）并关联：
-   ```bash
-   git -C ~/ai-memory remote add origin git@github.com:<你的用户名>/<你的私有记忆仓库>.git
-   ai-memory sync
-   ```
-
-4. **查看状态：**
+3. **查看状态：**
    ```bash
    ai-memory status
    ```
@@ -108,21 +102,19 @@
 ### 接入第二台机器
 
 ```bash
-# 1. 先克隆你自己的私有记忆仓库
-git clone git@github.com:<你的用户名>/<你的私有记忆仓库>.git ~/ai-memory
-
-# 2. 安装 ai-memory-cli
 git clone https://github.com/Zynoo71/ai-memory-cli.git ~/Code/ai-memory-cli
 cd ~/Code/ai-memory-cli
 ./install.sh
+ai-memory init --remote git@github.com:<你的用户名>/<你的私有记忆仓库>.git
 ```
-`install.sh` 会自动识别已存在的 `~/ai-memory`，锁定 `CORE.md`、注入该机器已安装的 Agent 并启动后台同步。
+`ai-memory init --remote` 会自动克隆已有的私有记忆仓库、锁定 `CORE.md`、注入该机器已安装的 Agent 并完成同步。
 
 ## 常用命令
 
 | 命令 | 说明 |
 | --- | --- |
-| `ai-memory init [dir]` | 初始化记忆仓库（默认 `~/ai-memory`），或接入已克隆的仓库（不会覆盖已有文件） |
+| `ai-memory init [dir] [--remote <url>]` | 初始化记忆仓库（默认 `~/ai-memory`），或直接克隆/绑定远端私有仓库并同步 |
+| `ai-memory link <url> [--no-sync]` | 绑定或更换记忆仓库的 `origin` 远端并同步 |
 | `ai-memory sync` | 手动执行同步（等同于 `memory-sync`） |
 | `ai-memory approve` | 交互式处理待解决的 `topics/*.md` 冲突或审批 `proposals/CORE.md`（等同于 `memory-approve`） |
 | `ai-memory approve --edit` | 用 `$EDITOR` 编辑 `CORE.md`，确认 diff 后提交、加锁并同步 |
