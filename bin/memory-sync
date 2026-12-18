@@ -681,17 +681,45 @@ def call_headless_resolver(rel: str, base_txt: str, remote_txt: str, local_txt: 
                 agy_stdin,
                 "agy-stream",
             ))
+        if shutil.which("codex"):
+            candidates.append(("codex", None, prompt, "codex-file"))
 
     if not candidates:
-        return None, "no headless agent CLI (omp/claude/agy) found on PATH", True
+        return None, "no headless agent CLI (omp/claude/agy/codex) found on PATH", True
 
     errors = []
     all_transient = True
     for name, cmd, stdin_payload, parser_kind in candidates:
         empty_cwd = tempfile.mkdtemp(prefix="ai-memory-merge-")
+        aux_dir = None
+        out_file = None
         try:
+            if parser_kind == "codex-file":
+                aux_dir = tempfile.mkdtemp(prefix="ai-memory-codex-")
+                os.chmod(aux_dir, 0o700)
+                schema_file = os.path.join(aux_dir, "schema.json")
+                out_file = os.path.join(aux_dir, "last.txt")
+                with open(schema_file, "w", encoding="utf-8") as sf:
+                    sf.write(SCHEMA_JSON)
+                run_cmd = [
+                    "codex",
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--color",
+                    "never",
+                    "--output-schema",
+                    schema_file,
+                    "-o",
+                    out_file,
+                    "-",
+                ]
+            else:
+                run_cmd = cmd
             proc = subprocess.run(
-                cmd,
+                run_cmd,
                 input=stdin_payload,
                 text=True,
                 stdout=subprocess.PIPE,
@@ -699,6 +727,10 @@ def call_headless_resolver(rel: str, base_txt: str, remote_txt: str, local_txt: 
                 cwd=empty_cwd,
                 timeout=65,
             )
+            file_out = ""
+            if out_file and os.path.isfile(out_file):
+                with open(out_file, "r", encoding="utf-8", errors="replace") as of:
+                    file_out = of.read()
         except subprocess.TimeoutExpired:
             errors.append(f"{name}: timed out")
             continue
@@ -707,6 +739,8 @@ def call_headless_resolver(rel: str, base_txt: str, remote_txt: str, local_txt: 
             continue
         finally:
             shutil.rmtree(empty_cwd, ignore_errors=True)
+            if aux_dir:
+                shutil.rmtree(aux_dir, ignore_errors=True)
 
         if proc.returncode != 0:
             err_snip = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -715,7 +749,12 @@ def call_headless_resolver(rel: str, base_txt: str, remote_txt: str, local_txt: 
             continue
 
         try:
-            data = parse_agy_stream_output(proc.stdout) if parser_kind == "agy-stream" else parse_json_payload(proc.stdout)
+            if parser_kind == "agy-stream":
+                data = parse_agy_stream_output(proc.stdout)
+            elif parser_kind == "codex-file":
+                data = parse_json_payload(file_out or proc.stdout)
+            else:
+                data = parse_json_payload(proc.stdout)
         except Exception as exc:
             all_transient = False
             errors.append(f"{name}: invalid JSON ({exc})")

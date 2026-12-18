@@ -62,7 +62,7 @@
 
 ### 4. 智能冲突合并（带确定性校验）
 当 `topics/*.md` 在多台机器上产生分歧时：
-1. 若 `PATH` 中存在 headless Agent CLI（`omp`、`claude`、`agy`，或通过 `AI_MEMORY_RESOLVER_CMD` 自定义），`memory-sync` 会尝试严格的语义三方合并（禁用工具、使用随机分隔符防注入）。
+1. 若 `PATH` 中存在 headless Agent CLI（`omp`、`claude`、`agy`、`codex`，或通过 `AI_MEMORY_RESOLVER_CMD` 自定义），`memory-sync` 会尝试严格的语义三方合并（只读/沙箱执行、使用随机分隔符防注入）。
 2. 合并结果必须通过**确定性校验器**：禁止凭空新增远端/本地均不存在的行、禁止静默丢失共有行或新增行、禁止复活单边删除的行、禁止残留冲突标记，并再次执行密钥扫描。
 3. 遇到真正的语义矛盾、删改冲突、L0 文件冲突，或本机未安装 CLI 时，会优雅降级到 `~/.local/state/ai-memory/conflicts/` 并发送桌面通知。运行 `memory-approve` 即可查看彩色 diff（已装 `delta` 时优先使用，否则使用内置支持中文行内高亮的 ANSI diff），按键选择 `[r]emote` / `[l]ocal` / `[e]dit`。
 
@@ -74,7 +74,7 @@
 
 * macOS 或 Linux（Windows 请在 WSL 中使用）
 * `bash`、`git`、`python3`（仅需标准库）
-* 可选：`delta`（更美观的并排 diff）；`claude` / `omp` / `agy` 或自定义 CLI（用于自动语义合并）
+* 可选：`delta`（更美观的并排 diff）；`claude` / `omp` / `agy` / `codex` 或自定义 CLI（用于自动语义合并）
 
 ## 快速开始
 

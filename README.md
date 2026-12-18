@@ -62,7 +62,7 @@ Anything you write outside those markers is preserved. Only agents whose parent 
 
 ### 4. Smart Conflict Resolution (with Deterministic Guardrails)
 When `topics/*.md` diverges across machines:
-1. If a headless agent CLI is available on `PATH` (`omp`, `claude`, `agy`, or a custom `AI_MEMORY_RESOLVER_CMD`), `memory-sync` attempts a strict 3-way semantic merge (with tools disabled and randomized delimiters).
+1. If a headless agent CLI is available on `PATH` (`omp`, `claude`, `agy`, `codex`, or a custom `AI_MEMORY_RESOLVER_CMD`), `memory-sync` attempts a strict 3-way semantic merge (with sandboxed/read-only execution and randomized delimiters).
 2. A deterministic validator rejects the merge if it invents any new line not present in remote/local, silently drops shared or newly added lines, resurrects a one-sided deletion, leaves conflict markers, or triggers the secret scan.
 3. Genuine semantic contradictions, delete/modify conflicts, L0 conflicts, or missing CLIs gracefully fall back to `~/.local/state/ai-memory/conflicts/` with a desktop notification. Run `memory-approve` to inspect the colored diff (uses `delta` if installed, or built-in CJK-aware ANSI diff) and pick `[r]emote`, `[l]ocal`, or `[e]dit`.
 
@@ -74,7 +74,7 @@ When `topics/*.md` diverges across machines:
 
 * macOS or Linux (Windows users can use WSL)
 * `bash`, `git`, `python3` (standard library only)
-* Optional: `delta` for side-by-side diffs; `claude` / `omp` / `agy` (or any custom CLI) for automatic semantic conflict resolution
+* Optional: `delta` for side-by-side diffs; `claude` / `omp` / `agy` / `codex` (or any custom CLI) for automatic semantic conflict resolution
 
 ## Quick Start
 
