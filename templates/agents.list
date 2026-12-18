@@ -1,0 +1,9 @@
+# Local machine agent entry list (copied once by install.sh / ai-memory init to ~/.config/ai-memory/agents.list).
+# Never auto-overwritten on upgrades. Edit ~/.config/ai-memory/agents.list to add/remove agents on this machine.
+# Only targets whose parent directory already exists on this machine are updated.
+~/.claude/CLAUDE.md
+~/.codex/AGENTS.md
+~/.omp/agent/AGENTS.md
+~/.pi/agent/AGENTS.md
+~/.gemini/GEMINI.md
+~/.config/opencode/AGENTS.md

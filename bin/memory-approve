@@ -1,0 +1,974 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+BIN_DIR="$HOME/.local/bin"
+CONFIG_DIR="$HOME/.config/ai-memory"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_DIR="$HOME/.local/state/ai-memory"
+
+load_config() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]*}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]*}"}"
+    val="${val#\"}" ; val="${val%\"}"
+    val="${val#\'}" ; val="${val%\'}"
+    case "$key" in
+      AI_MEMORY_DIR)
+        if [[ -z "${AI_MEMORY_DIR:-}" ]]; then AI_MEMORY_DIR="$val"; fi
+        ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+load_config
+MEM_DIR="${AI_MEMORY_DIR:-$HOME/ai-memory}"
+if [[ "$MEM_DIR" == "~" ]]; then
+  MEM_DIR="$HOME"
+elif [[ "$MEM_DIR" == "~/"* ]]; then
+  MEM_DIR="$HOME/${MEM_DIR#\~/}"
+fi
+LOCK_DIR="$STATE_DIR/sync.lock"
+ALERT_STATE_FILE="$STATE_DIR/last-alert.key"
+CONFLICT_DIR="$STATE_DIR/conflicts"
+CONFLICT_STATE_FILE="$CONFLICT_DIR/state.json"
+CONFLICT_PAIR_FILE="$STATE_DIR/last-conflict-pair.key"
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+
+LOCK_OWNED=0
+TMP_SNAP=""
+TMP_INSTALL=""
+TMP_CHOICE_DIR=""
+RESOLVE_RESULT=""
+
+cleanup() {
+  rm -f "${TMP_SNAP:-}" "${TMP_INSTALL:-}" 2>/dev/null || true
+  if [[ -n "${TMP_CHOICE_DIR:-}" && -d "${TMP_CHOICE_DIR:-}" ]]; then
+    rm -rf "$TMP_CHOICE_DIR" 2>/dev/null || true
+  fi
+  if [[ -f "$MEM_DIR/CORE.md" ]]; then
+    chmod 444 "$MEM_DIR/CORE.md" 2>/dev/null || true
+  fi
+  if (( LOCK_OWNED == 1 )); then
+    if [[ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" == "$$" ]]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+    LOCK_OWNED=0
+  fi
+}
+trap cleanup EXIT
+trap 'exit 143' TERM INT HUP
+
+usage() {
+  cat <<'EOF'
+Usage:
+  memory-approve              Resolve pending memory conflicts (if any), else review proposals/CORE.md
+  memory-approve --conflicts  Inspect and resolve pending topics/*.md sync conflicts
+  memory-approve --edit       Edit CORE.md in your memory repo with $EDITOR, confirm diff, commit & sync
+EOF
+}
+
+is_dir_older_than() {
+  local path="$1"
+  local secs="$2"
+  python3 - "$path" "$secs" <<'PY'
+import os, sys, time
+try:
+    age = time.time() - os.stat(sys.argv[1]).st_mtime
+    sys.exit(0 if age > float(sys.argv[2]) else 1)
+except OSError:
+    sys.exit(1)
+PY
+}
+
+acquire_lock() {
+  local tries=0
+  while (( tries < 10 )); do
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\n' "$$" > "$LOCK_DIR/pid"
+      LOCK_OWNED=1
+      return 0
+    fi
+    local stale=0
+    if [[ ! -f "$LOCK_DIR/pid" ]]; then
+      is_dir_older_than "$LOCK_DIR" 30 && stale=1
+    else
+      local old_pid
+      old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+      if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
+        stale=1
+      elif [[ -z "$old_pid" ]] && is_dir_older_than "$LOCK_DIR" 30; then
+        stale=1
+      fi
+    fi
+    if (( stale == 1 )); then
+      local reclaim_lock="${LOCK_DIR}.reclaim"
+      if mkdir "$reclaim_lock" 2>/dev/null; then
+        local still_stale=0
+        if [[ ! -f "$LOCK_DIR/pid" ]]; then
+          is_dir_older_than "$LOCK_DIR" 30 && still_stale=1
+        else
+          local cur_pid
+          cur_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+          if [[ -n "$cur_pid" ]] && ! kill -0 "$cur_pid" 2>/dev/null; then
+            still_stale=1
+          elif [[ -z "$cur_pid" ]] && is_dir_older_than "$LOCK_DIR" 30; then
+            still_stale=1
+          fi
+        fi
+        if (( still_stale == 1 )); then
+          rm -rf "$LOCK_DIR" 2>/dev/null || true
+        fi
+        rmdir "$reclaim_lock" 2>/dev/null || true
+      fi
+      tries=$((tries + 1))
+      continue
+    fi
+    sleep 1
+    tries=$((tries + 1))
+  done
+  echo "ERROR: could not acquire $LOCK_DIR (another sync is running)." >&2
+  exit 1
+}
+
+release_lock() {
+  if (( LOCK_OWNED == 1 )); then
+    if [[ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" == "$$" ]]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
+    LOCK_OWNED=0
+  fi
+}
+
+check_repo_ready_for_approve() {
+  local git_dir
+  git_dir="$(git -C "$MEM_DIR" rev-parse --git-dir)"
+  [[ "$git_dir" = /* ]] || git_dir="$MEM_DIR/$git_dir"
+  if [[ -d "$git_dir/rebase-merge" || -d "$git_dir/rebase-apply" || -f "$git_dir/MERGE_HEAD" ]]; then
+    echo "ERROR: $MEM_DIR is currently mid-merge/rebase. Resolve it manually with git first." >&2
+    exit 1
+  fi
+  local cur_branch
+  cur_branch="$(git -C "$MEM_DIR" symbolic-ref --short HEAD 2>/dev/null || true)"
+  if [[ "$cur_branch" != "main" ]]; then
+    echo "ERROR: expected branch main in $MEM_DIR (found '${cur_branch:-detached}')." >&2
+    exit 1
+  fi
+}
+
+check_clean_protected() {
+  check_repo_ready_for_approve
+  local dirty
+  dirty="$(git -C "$MEM_DIR" status --porcelain -- . ':!topics' ':!journal' ':!proposals')"
+  if [[ -n "$dirty" ]]; then
+    echo "ERROR: protected files are already dirty in $MEM_DIR:" >&2
+    printf '%s\n' "$dirty" >&2
+    echo "Inspect and clean with git before running memory-approve." >&2
+    exit 1
+  fi
+}
+
+check_clean_tracked_worktree() {
+  local dirty
+  dirty="$(git -C "$MEM_DIR" status --porcelain --untracked-files=no)"
+  if [[ -n "$dirty" ]]; then
+    echo "ERROR: tracked files have uncommitted changes in $MEM_DIR:" >&2
+    printf '%s\n' "$dirty" >&2
+    echo "Run 'memory-sync' first (or clean them) before resolving conflicts." >&2
+    exit 1
+  fi
+}
+
+install_core_from_snapshot() {
+  local snap="$1"
+  chmod 644 "$MEM_DIR/CORE.md"
+  TMP_INSTALL="$(mktemp "$MEM_DIR/.tmp.CORE.XXXXXX")"
+  cat "$snap" > "$TMP_INSTALL"
+  chmod 444 "$TMP_INSTALL"
+  mv -f "$TMP_INSTALL" "$MEM_DIR/CORE.md"
+  TMP_INSTALL=""
+}
+
+confirm_tty() {
+  local prompt="$1"
+  if ! ( : < /dev/tty ) 2>/dev/null; then
+    echo "ERROR: memory-approve requires an interactive terminal (/dev/tty)." >&2
+    exit 1
+  fi
+  local ans=""
+  read -r -p "$prompt" ans < /dev/tty
+  printf '%s' "$ans"
+}
+
+IFS= read -r -d '' DIFF_RENDERER_PY <<'PY' || true
+import difflib, os, re, shutil, signal, subprocess, sys
+
+old_path, new_path, old_label, new_label = sys.argv[1:5]
+with open(old_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+    old_text = f.read()
+with open(new_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+    new_text = f.read()
+
+old_raw = old_text.splitlines(keepends=True)
+new_raw = new_text.splitlines(keepends=True)
+
+use_color = (
+    sys.stdout.isatty()
+    and not os.environ.get("NO_COLOR")
+    and os.environ.get("TERM", "") != "dumb"
+)
+
+def write_stdout(text: str):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        os._exit(0)
+
+def page_output(text: str):
+    line_count = text.count("\n")
+    rows = shutil.get_terminal_size((80, 24)).lines
+    if use_color and line_count > max(rows - 6, 10) and shutil.which("less"):
+        # Use a caught no-op SIGINT handler in parent (reset to SIG_DFL on execve in child)
+        # so Ctrl-C inside less never triggers Python KeyboardInterrupt -> SIGKILL -> broken termios.
+        old_sigint = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            subprocess.run(["less", "-RFX"], input=text, text=True)
+            return
+        except OSError:
+            pass
+        finally:
+            signal.signal(signal.SIGINT, old_sigint)
+    write_stdout(text)
+
+def strip_eol(line: str) -> str:
+    if line.endswith("\r\n"):
+        return line[:-2]
+    if line.endswith("\n") or line.endswith("\r"):
+        return line[:-1]
+    return line
+
+def eol_kind(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "CRLF"
+    if line.endswith("\n"):
+        return "LF"
+    if line.endswith("\r"):
+        return "CR"
+    return "NONE"
+
+# Build standards-compliant unified diff (handles missing trailing newlines per line)
+raw_unified = list(difflib.unified_diff(
+    old_raw,
+    new_raw,
+    fromfile=old_label,
+    tofile=new_label,
+    n=3,
+))
+
+if not raw_unified:
+    write_stdout("(no line diff)\n")
+    sys.exit(0)
+
+unified = []
+for idx, line in enumerate(raw_unified):
+    is_header = idx < 2 or line.startswith("@@ ")
+    if not is_header and not line.endswith("\n"):
+        unified.append(line + "\n")
+        unified.append("\\ No newline at end of file\n")
+    else:
+        unified.append(line if line.endswith("\n") else line + "\n")
+
+if not use_color:
+    write_stdout("".join(unified))
+    sys.exit(0)
+
+# Tier 1: use delta if installed (capture with --paging=never, page uniformly via page_output)
+if shutil.which("delta"):
+    cols = shutil.get_terminal_size((80, 24)).columns
+    cmd = ["delta", "--line-numbers", "--paging=never", f"--width={cols}"]
+    if cols >= 120:
+        cmd.append("--side-by-side")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="".join(unified),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            page_output(proc.stdout)
+            sys.exit(0)
+    except OSError:
+        pass
+
+# Tier 2: zero-dependency ANSI unified diff with CJK-aware inline highlight
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+RED = "\033[31m"
+GREEN = "\033[32m"
+RED_HL = "\033[1;41;97m"
+GREEN_HL = "\033[1;42;30m"
+
+TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]|[^\sA-Za-z0-9_\u4e00-\u9fff]+|\s+")
+
+def highlight_pair(old_line: str, new_line: str):
+    if difflib.SequenceMatcher(None, old_line, new_line).ratio() < 0.45:
+        return f"{RED}{old_line}{RESET}", f"{GREEN}{new_line}{RESET}"
+    a_toks = TOKEN_RE.findall(old_line)
+    b_toks = TOKEN_RE.findall(new_line)
+    sm = difflib.SequenceMatcher(None, a_toks, b_toks)
+    o_parts, n_parts = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        a_seg = "".join(a_toks[i1:i2])
+        b_seg = "".join(b_toks[j1:j2])
+        if tag == "equal":
+            if a_seg:
+                o_parts.append(f"{RED}{a_seg}{RESET}")
+            if b_seg:
+                n_parts.append(f"{GREEN}{b_seg}{RESET}")
+        elif tag == "delete":
+            if a_seg:
+                o_parts.append(f"{RED_HL}{a_seg}{RESET}")
+        elif tag == "insert":
+            if b_seg:
+                n_parts.append(f"{GREEN_HL}{b_seg}{RESET}")
+        elif tag == "replace":
+            if a_seg:
+                o_parts.append(f"{RED_HL}{a_seg}{RESET}")
+            if b_seg:
+                n_parts.append(f"{GREEN_HL}{b_seg}{RESET}")
+    return "".join(o_parts), "".join(n_parts)
+
+def align_replace_pairs(o_stripped, n_stripped):
+    m, n = len(o_stripped), len(n_stripped)
+    if m == n:
+        return [(k, k) for k in range(m)]
+    if m * n > 400:
+        return [(k, k) for k in range(min(m, n))]
+    # Order-preserving max-similarity DP alignment
+    sim = [[0.0] * n for _ in range(m)]
+    for i in range(m):
+        for j in range(n):
+            r = difflib.SequenceMatcher(None, o_stripped[i], n_stripped[j]).ratio()
+            sim[i][j] = r if r >= 0.45 else 0.0
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    bt = [[0] * (n + 1) for _ in range(m + 1)]  # 1: match, 2: skip i, 3: skip j
+    for i in range(m - 1, -1, -1):
+        for j in range(n - 1, -1, -1):
+            best = dp[i + 1][j]
+            act = 2
+            if dp[i][j + 1] > best:
+                best = dp[i][j + 1]
+                act = 3
+            if sim[i][j] > 0.0 and sim[i][j] + dp[i + 1][j + 1] > best:
+                best = sim[i][j] + dp[i + 1][j + 1]
+                act = 1
+            dp[i][j] = best
+            bt[i][j] = act
+    pairs = []
+    i = j = 0
+    while i < m and j < n:
+        if bt[i][j] == 1:
+            pairs.append((i, j))
+            i += 1
+            j += 1
+        elif bt[i][j] == 2:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+max_ln = max(len(old_raw), len(new_raw), 1)
+w = max(len(str(max_ln)), 3)
+
+def fmt_gutter(o_no, n_no):
+    os_ = str(o_no).rjust(w) if o_no is not None else " " * w
+    ns_ = str(n_no).rjust(w) if n_no is not None else " " * w
+    return f"{DIM}{os_} {ns_} │{RESET}"
+
+out = [
+    f"{BOLD}{RED}--- {old_label}{RESET}",
+    f"{BOLD}{GREEN}+++ {new_label}{RESET}",
+]
+
+# Run SequenceMatcher on keepends=True lines so EOF-newline & CRLF diffs are never dropped
+sm_lines = difflib.SequenceMatcher(None, old_raw, new_raw)
+for group in sm_lines.get_grouped_opcodes(n=3):
+    first, last = group[0], group[-1]
+    o_start, o_cnt = first[1] + 1, last[2] - first[1]
+    n_start, n_cnt = first[3] + 1, last[4] - first[3]
+    if o_cnt == 0:
+        o_start -= 1
+    if n_cnt == 0:
+        n_start -= 1
+    out.append(f"{CYAN}@@ -{o_start},{o_cnt} +{n_start},{n_cnt} @@{RESET}")
+
+    for tag, i1, i2, j1, j2 in group:
+        if tag == "equal":
+            for k in range(i2 - i1):
+                out.append(f"{fmt_gutter(i1 + k + 1, j1 + k + 1)}   {strip_eol(old_raw[i1 + k])}")
+        elif tag == "delete":
+            for idx in range(i1, i2):
+                out.append(f"{fmt_gutter(idx + 1, None)} {RED}- {strip_eol(old_raw[idx])}{RESET}")
+                if eol_kind(old_raw[idx]) == "NONE":
+                    out.append(f"{fmt_gutter(None, None)} {DIM}\\ No newline at end of file{RESET}")
+        elif tag == "insert":
+            for idx in range(j1, j2):
+                out.append(f"{fmt_gutter(None, idx + 1)} {GREEN}+ {strip_eol(new_raw[idx])}{RESET}")
+                if eol_kind(new_raw[idx]) == "NONE":
+                    out.append(f"{fmt_gutter(None, None)} {DIM}\\ No newline at end of file{RESET}")
+        elif tag == "replace":
+            o_chunk = old_raw[i1:i2]
+            n_chunk = new_raw[j1:j2]
+            o_str = [strip_eol(x) for x in o_chunk]
+            n_str = [strip_eol(x) for x in n_chunk]
+            o_rendered = [f"{RED}{s}{RESET}" for s in o_str]
+            n_rendered = [f"{GREEN}{s}{RESET}" for s in n_str]
+            for oi, nj in align_replace_pairs(o_str, n_str):
+                if o_str[oi] == n_str[nj] and eol_kind(o_chunk[oi]) != eol_kind(n_chunk[nj]):
+                    oe, ne = eol_kind(o_chunk[oi]), eol_kind(n_chunk[nj])
+                    o_rendered[oi] = f"{RED}{o_str[oi]}{RESET} {DIM}[{oe}]{RESET}"
+                    n_rendered[nj] = f"{GREEN}{n_str[nj]}{RESET} {DIM}[{ne}]{RESET}"
+                else:
+                    o_rendered[oi], n_rendered[nj] = highlight_pair(o_str[oi], n_str[nj])
+            for k, body in enumerate(o_rendered):
+                idx = i1 + k
+                out.append(f"{fmt_gutter(idx + 1, None)} {RED}- {RESET}{body}")
+                if eol_kind(old_raw[idx]) == "NONE":
+                    out.append(f"{fmt_gutter(None, None)} {DIM}\\ No newline at end of file{RESET}")
+            for k, body in enumerate(n_rendered):
+                idx = j1 + k
+                out.append(f"{fmt_gutter(None, idx + 1)} {GREEN}+ {RESET}{body}")
+                if eol_kind(new_raw[idx]) == "NONE":
+                    out.append(f"{fmt_gutter(None, None)} {DIM}\\ No newline at end of file{RESET}")
+
+page_output("\n".join(out) + "\n")
+PY
+
+show_diff() {
+  local old_file="$1"
+  local new_file="$2"
+  local old_label="${3:-$old_file}"
+  local new_label="${4:-$new_file}"
+  local rc=0
+  trap ':' INT
+  python3 -c "$DIFF_RENDERER_PY" "$old_file" "$new_file" "$old_label" "$new_label" || rc=$?
+  trap 'exit 143' TERM INT HUP
+  return "$rc"
+}
+
+resolve_conflicts() {
+  RESOLVE_RESULT="none"
+  if [[ ! -f "$CONFLICT_STATE_FILE" ]]; then
+    return 0
+  fi
+
+  acquire_lock
+  check_clean_protected
+  check_clean_tracked_worktree
+
+  export GIT_TERMINAL_PROMPT=0
+  export GIT_SSH_COMMAND="ssh -o ConnectTimeout=10 -o BatchMode=yes"
+  git -C "$MEM_DIR" fetch -q origin 2>/dev/null || true
+
+  # If origin/main is already an ancestor of HEAD, conflict was already resolved externally
+  if git -C "$MEM_DIR" rev-parse --verify origin/main >/dev/null 2>&1 && \
+     git -C "$MEM_DIR" merge-base --is-ancestor origin/main HEAD 2>/dev/null; then
+    rm -rf "$CONFLICT_DIR" "$CONFLICT_PAIR_FILE" "$ALERT_STATE_FILE"
+    echo "Stale conflict state cleared (origin/main is already merged)."
+    release_lock
+    RESOLVE_RESULT="stale"
+    return 0
+  fi
+
+  local parsed_meta
+  parsed_meta="$(python3 - "$CONFLICT_STATE_FILE" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(d.get("status", ""))
+print(d.get("local_head", ""))
+print(d.get("remote_head", ""))
+PY
+  )"
+  local state_status recorded_local recorded_remote current_local current_remote
+  state_status="$(printf '%s\n' "$parsed_meta" | sed -n '1p')"
+  recorded_local="$(printf '%s\n' "$parsed_meta" | sed -n '2p')"
+  recorded_remote="$(printf '%s\n' "$parsed_meta" | sed -n '3p')"
+
+  if [[ -z "$state_status" || -z "$recorded_local" || -z "$recorded_remote" ]]; then
+    echo "ERROR: corrupted conflict state in $CONFLICT_STATE_FILE." >&2
+    exit 1
+  fi
+
+  current_local="$(git -C "$MEM_DIR" rev-parse HEAD)"
+  current_remote="$(git -C "$MEM_DIR" rev-parse origin/main 2>/dev/null || true)"
+
+  if [[ "$state_status" == "l0_conflict" ]]; then
+    echo "=== Protected (L0) / Manual File Conflict — Manual Git Resolution Required ==="
+    if [[ -f "$CONFLICT_DIR/report.md" ]]; then
+      cat "$CONFLICT_DIR/report.md"
+    fi
+    echo ""
+    echo "Resolve manually:"
+    echo "  cd \"$MEM_DIR\" && git pull --rebase origin main"
+    echo "Then run: memory-sync"
+    exit 1
+  fi
+
+  if [[ "$current_local" != "$recorded_local" || "$current_remote" != "$recorded_remote" ]]; then
+    echo "HEAD or origin/main changed since this conflict was recorded."
+    echo "Clearing cached conflict state and re-running memory-sync..."
+    rm -rf "$CONFLICT_DIR" "$CONFLICT_PAIR_FILE"
+    release_lock
+    exec "$BIN_DIR/memory-sync"
+  fi
+
+  if ! ( : < /dev/tty ) 2>/dev/null; then
+    echo "ERROR: memory-approve requires an interactive terminal (/dev/tty)." >&2
+    exit 1
+  fi
+
+  TMP_CHOICE_DIR="$(mktemp -d)"
+  chmod 700 "$TMP_CHOICE_DIR"
+
+  # Interactive review & choice collection via Python (reading choices from /dev/tty)
+  local py_rc=0
+  trap ':' INT
+  python3 - "$MEM_DIR" "$CONFLICT_DIR" "$TMP_CHOICE_DIR" "${EDITOR:-vi}" "$DIFF_RENDERER_PY" <<'PY' || py_rc=$?
+import json, os, re, shlex, signal, subprocess, sys
+
+mem_dir, conflict_dir, choice_dir, editor_cmd, diff_renderer_py = sys.argv[1:6]
+real_conflict_dir = os.path.realpath(conflict_dir)
+state = json.load(open(os.path.join(conflict_dir, "state.json"), encoding="utf-8"))
+
+SECRET_PATTERNS = [
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("api-sk-token", re.compile(r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
+    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("assigned-secret", re.compile(
+        r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]?([^\s'\"\x60]{12,})['\"]?"
+    )),
+]
+PLACEHOLDER_RE = re.compile(r"(?i)(?:your[_-]|example|placeholder|redacted|changeme|\*{4,}|x{6,}|<[^>]+>|\$\{[^}]+\})")
+TPL_MARKERS = ("<!-- >>> REMOTE (origin/main) >>> -->", "<!-- === LOCAL (this machine) === -->", "<!-- <<< END CONFLICT <<< -->")
+
+def scan_secrets(text: str):
+    for lineno, line in enumerate(text.split("\n"), 1):
+        for label, rx in SECRET_PATTERNS:
+            m = rx.search(line)
+            if not m:
+                continue
+            val = m.group(1) if m.lastindex else m.group(0)
+            if PLACEHOLDER_RE.search(val):
+                continue
+            return f"line {lineno} ({label})"
+    return None
+
+def resolve_blob_path(rel_blob):
+    if not rel_blob:
+        return None
+    full = os.path.realpath(os.path.join(conflict_dir, rel_blob))
+    if not full.startswith(real_conflict_dir + os.sep):
+        raise ValueError(f"unsafe blob path in state.json: {rel_blob}")
+    if not os.path.exists(full):
+        return None
+    return full
+
+print("============================================================")
+print(f"Pending ai-memory conflict ({state.get('status')})")
+print(f"Summary: {state.get('summary')}")
+print("============================================================\n")
+
+tty = open("/dev/tty", "r", encoding="utf-8")
+plan = {}
+
+files = state.get("files", [])
+if not files:
+    print("ERROR: no files recorded in conflict state; resolve manually in git.", file=sys.stderr)
+    sys.exit(2)
+
+for idx, fobj in enumerate(files, 1):
+    rel = fobj["path"]
+    if not re.fullmatch(r"topics/[A-Za-z0-9._-]+\.md", rel):
+        print(f"ERROR: non-topic path {rel} in conflict state; resolve manually.", file=sys.stderr)
+        sys.exit(2)
+
+    r_path = resolve_blob_path(fobj.get("remote_blob"))
+    l_path = resolve_blob_path(fobj.get("local_blob"))
+    r_bytes = open(r_path, "rb").read() if r_path is not None else None
+    l_bytes = open(l_path, "rb").read() if l_path is not None else None
+    r_txt = r_bytes.decode("utf-8", errors="replace") if r_bytes is not None else None
+    l_txt = l_bytes.decode("utf-8", errors="replace") if l_bytes is not None else None
+
+    print(f"--- [{idx}/{len(files)}] {rel} ---")
+    print(f"Reason: {fobj.get('reason')}\n", flush=True)
+
+    if r_path is not None and l_path is not None:
+        old_sigint = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    diff_renderer_py,
+                    r_path,
+                    l_path,
+                    f"REMOTE (origin/main): {rel}",
+                    f"LOCAL (this machine): {rel}",
+                ],
+                check=False,
+            )
+        finally:
+            signal.signal(signal.SIGINT, old_sigint)
+    elif r_txt is None:
+        print("REMOTE (origin/main): [DELETED]")
+        print("LOCAL  (this machine):")
+        print(l_txt)
+    else:
+        print("REMOTE (origin/main):")
+        print(r_txt)
+        print("LOCAL  (this machine): [DELETED]")
+    print("")
+
+    while True:
+        sys.stdout.write(f"Choose for {rel} — [r]emote / [l]ocal / [e]dit merged / [q]uit: ")
+        sys.stdout.flush()
+        ans = tty.readline()
+        if not ans:
+            print("\nCancelled.")
+            sys.exit(3)
+        ans = ans.strip().lower()
+        if ans == "q":
+            print("Cancelled. Conflict kept pending.")
+            sys.exit(3)
+        if ans == "r":
+            if r_bytes is None:
+                plan[rel] = {"action": "delete"}
+            else:
+                sec = scan_secrets(r_bytes.decode("utf-8", errors="replace"))
+                if sec:
+                    print(f"ERROR: remote blob blocked by secret scan ({sec}); choose [e] to clean it.")
+                    continue
+                out = os.path.join(choice_dir, f"choice_{idx}.md")
+                open(out, "wb").write(r_bytes)
+                plan[rel] = {"action": "write", "file": out}
+            break
+        if ans == "l":
+            if l_bytes is None:
+                plan[rel] = {"action": "delete"}
+            else:
+                sec = scan_secrets(l_bytes.decode("utf-8", errors="replace"))
+                if sec:
+                    print(f"ERROR: local blob blocked by secret scan ({sec}); choose [e] to clean it.")
+                    continue
+                out = os.path.join(choice_dir, f"choice_{idx}.md")
+                open(out, "wb").write(l_bytes)
+                plan[rel] = {"action": "write", "file": out}
+            break
+        if ans == "e":
+            out = os.path.join(choice_dir, f"choice_{idx}.md")
+            tpl = (
+                f"{TPL_MARKERS[0]}\n"
+                f"{(r_txt or '').rstrip()}\n\n"
+                f"{TPL_MARKERS[1]}\n"
+                f"{(l_txt or '').rstrip()}\n"
+                f"{TPL_MARKERS[2]}\n"
+            )
+            with open(out, "w", encoding="utf-8") as ef:
+                ef.write(tpl)
+            os.chmod(out, 0o600)
+            try:
+                subprocess.check_call(shlex.split(editor_cmd) + [out], stdin=tty)
+                edited = open(out, "r", encoding="utf-8").read()
+            except (subprocess.CalledProcessError, UnicodeDecodeError, OSError) as exc:
+                print(f"ERROR: editor failed or invalid UTF-8 ({exc}); try again.")
+                continue
+            if any(m in edited for m in TPL_MARKERS):
+                print("ERROR: template markers still present in edited file; try again.")
+                continue
+            if not edited.strip():
+                print("ERROR: edited file is empty (use r/l to delete, or keep content).")
+                continue
+            sec = scan_secrets(edited)
+            if sec:
+                print(f"ERROR: edited file blocked by secret scan ({sec}); try again.")
+                continue
+            with open(out, "w", encoding="utf-8") as ef:
+                ef.write(edited.rstrip("\n") + "\n")
+            plan[rel] = {"action": "write", "file": out}
+            break
+        print("Invalid choice. Enter r, l, e, or q.")
+
+open(os.path.join(choice_dir, "plan.json"), "w", encoding="utf-8").write(json.dumps(plan))
+PY
+  trap 'exit 143' TERM INT HUP
+
+  if (( py_rc == 3 )); then
+    exit 0
+  elif (( py_rc != 0 )); then
+    exit "$py_rc"
+  fi
+
+  # Re-check worktree cleanliness right before rebase (agents may have edited topics/ during prompt)
+  if [[ -n "$(git -C "$MEM_DIR" status --porcelain --untracked-files=no)" ]]; then
+    local saved_dir="$STATE_DIR/saved-choices-$(date +%s)"
+    mv "$TMP_CHOICE_DIR" "$saved_dir"
+    TMP_CHOICE_DIR=""
+    echo "ERROR: tracked files in $MEM_DIR changed while you were reviewing." >&2
+    echo "Your choices/edits were preserved in: $saved_dir" >&2
+    echo "Run 'memory-sync' then retry 'memory-approve'." >&2
+    exit 1
+  fi
+
+  # Apply chosen resolutions atomically during git rebase --no-autostash origin/main,
+  # then enforce final worktree contents match the user's exact plan.
+  local commit_count max_steps
+  commit_count="$(git -C "$MEM_DIR" rev-list --count "origin/main..HEAD" 2>/dev/null || echo 5)"
+  max_steps=$(( commit_count + 1 ))
+  (( max_steps < 2 )) && max_steps=2
+
+  local apply_rc=0
+  python3 - "$MEM_DIR" "$TMP_CHOICE_DIR/plan.json" "$max_steps" <<'PY' || apply_rc=$?
+import json, os, subprocess, sys, tempfile
+
+mem_dir, plan_path, max_steps = sys.argv[1], sys.argv[2], int(sys.argv[3])
+plan = json.load(open(plan_path, encoding="utf-8"))
+rebase_started = False
+
+def is_mid_rebase():
+    gd = subprocess.check_output(["git", "-C", mem_dir, "rev-parse", "--git-dir"], text=True).strip()
+    if not os.path.isabs(gd):
+        gd = os.path.join(mem_dir, gd)
+    return os.path.isdir(os.path.join(gd, "rebase-merge")) or os.path.isdir(os.path.join(gd, "rebase-apply"))
+
+def abort_and_fail(msg):
+    if rebase_started and is_mid_rebase():
+        subprocess.run(["git", "-C", mem_dir, "rebase", "--abort"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def write_atomic(target, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".approve-tmp-")
+    try:
+        with os.fdopen(fd, "wb") as tf:
+            tf.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+if is_mid_rebase():
+    abort_and_fail("repository is already mid-rebase; resolve manually first")
+
+pre_rebase_head = subprocess.check_output(["git", "-C", mem_dir, "rev-parse", "HEAD"], text=True).strip()
+
+try:
+    rebase_started = True
+    proc = subprocess.run(
+        ["git", "-C", mem_dir, "rebase", "-q", "--no-autostash", "origin/main"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        if not is_mid_rebase():
+            abort_and_fail(f"git rebase failed: {proc.stderr.strip()}")
+        steps = 0
+        while steps < max_steps:
+            steps += 1
+            raw_u = subprocess.check_output(["git", "-C", mem_dir, "diff", "--name-only", "--diff-filter=U", "-z"])
+            unmerged = [p.decode("utf-8", errors="replace") for p in raw_u.split(b"\x00") if p]
+            if not unmerged:
+                abort_and_fail("rebase stopped with no unmerged files")
+            missing = [p for p in unmerged if p not in plan]
+            if missing:
+                abort_and_fail(f"unexpected additional conflict in {', '.join(missing)}; run memory-sync to refresh conflict state")
+            for rel in unmerged:
+                act = plan[rel]
+                if act["action"] == "delete":
+                    subprocess.check_call(["git", "-C", mem_dir, "rm", "-qf", "--", rel])
+                else:
+                    data = open(act["file"], "rb").read()
+                    write_atomic(os.path.join(mem_dir, rel), data)
+                    subprocess.check_call(["git", "-C", mem_dir, "add", "--", rel])
+
+            env = os.environ.copy()
+            env["GIT_EDITOR"] = "true"
+            cached_empty = subprocess.run(["git", "-C", mem_dir, "diff", "--cached", "--quiet"]).returncode == 0
+            if cached_empty:
+                c = subprocess.run(["git", "-C", mem_dir, "rebase", "--skip"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            else:
+                c = subprocess.run(["git", "-C", mem_dir, "rebase", "--continue"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if c.returncode == 0:
+                break
+            if not is_mid_rebase():
+                abort_and_fail(f"rebase continue failed: {c.stderr.strip()}")
+        else:
+            abort_and_fail(f"exceeded max rebase resolution steps ({max_steps})")
+
+    # Enforce final worktree matches the user's exact plan (handles multi-commit replays where a later commit touched the file)
+    adjusted = []
+    for rel, act in plan.items():
+        target = os.path.join(mem_dir, rel)
+        if act["action"] == "delete":
+            if os.path.exists(target):
+                subprocess.check_call(["git", "-C", mem_dir, "rm", "-qf", "--", rel])
+                adjusted.append(rel)
+        else:
+            want = open(act["file"], "rb").read()
+            have = open(target, "rb").read() if os.path.exists(target) else None
+            if have != want:
+                write_atomic(target, want)
+                subprocess.check_call(["git", "-C", mem_dir, "add", "--", rel])
+                adjusted.append(rel)
+
+    if adjusted:
+        subprocess.check_call(["git", "-C", mem_dir, "commit", "-q", "-m", "memory: apply conflict resolution", "--"] + adjusted)
+except BaseException as exc:
+    if rebase_started and is_mid_rebase():
+        subprocess.run(["git", "-C", mem_dir, "rebase", "--abort"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        # Restore pre-rebase HEAD if enforcement failed after rebase finished
+        subprocess.run(["git", "-C", mem_dir, "reset", "-q", "--hard", pre_rebase_head], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not isinstance(exc, SystemExit):
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+    raise
+PY
+
+  if (( apply_rc != 0 )); then
+    exit "$apply_rc"
+  fi
+
+  rm -rf "$CONFLICT_DIR" "$CONFLICT_PAIR_FILE" "$ALERT_STATE_FILE"
+  release_lock
+  "$BIN_DIR/memory-sync"
+  echo "Conflict resolved and synced."
+  RESOLVE_RESULT="resolved"
+  return 0
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  --conflicts)
+    if [[ ! -f "$CONFLICT_STATE_FILE" ]]; then
+      echo "No pending conflicts."
+      exit 0
+    fi
+    resolve_conflicts
+    ;;
+  --edit)
+    acquire_lock
+    check_clean_protected
+    TMP_SNAP="$(mktemp)"
+    chmod 600 "$TMP_SNAP"
+    cp "$MEM_DIR/CORE.md" "$TMP_SNAP"
+    sh -c "${EDITOR:-vi} \"\$1\"" sh "$TMP_SNAP"
+    if cmp -s "$MEM_DIR/CORE.md" "$TMP_SNAP"; then
+      echo "No changes made."
+      exit 0
+    fi
+    show_diff "$MEM_DIR/CORE.md" "$TMP_SNAP" "CORE.md" "(edited) CORE.md"
+    echo ""
+    ans="$(confirm_tty "Apply changes to CORE.md, commit and sync? [y/N] ")"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      install_core_from_snapshot "$TMP_SNAP"
+      git -C "$MEM_DIR" commit --only -m "memory(L0): edit CORE.md" -- CORE.md
+      release_lock
+      "$BIN_DIR/memory-sync"
+      echo "Approved and synced CORE.md."
+    else
+      echo "Cancelled."
+    fi
+    ;;
+  "")
+    if [[ -f "$CONFLICT_STATE_FILE" ]]; then
+      resolve_conflicts
+      if [[ "$RESOLVE_RESULT" == "resolved" ]]; then
+        exit 0
+      fi
+    fi
+
+    prop="$MEM_DIR/proposals/CORE.md"
+    if [[ ! -f "$prop" ]]; then
+      echo "No pending conflicts or CORE.md proposals."
+      exit 0
+    fi
+    acquire_lock
+    check_clean_protected
+
+    # Snapshot proposal into 0600 temp file to prevent TOCTOU between diff and install
+    TMP_SNAP="$(mktemp)"
+    chmod 600 "$TMP_SNAP"
+    cp "$prop" "$TMP_SNAP"
+
+    if cmp -s "$MEM_DIR/CORE.md" "$TMP_SNAP"; then
+      echo "Proposal proposals/CORE.md is identical to current CORE.md."
+      ans="$(confirm_tty "Delete identical proposal? [y/N] ")"
+      if [[ "$ans" =~ ^[Yy]$ ]]; then
+        rm -f "$prop"
+        if git -C "$MEM_DIR" ls-files --error-unmatch proposals/CORE.md >/dev/null 2>&1; then
+          git -C "$MEM_DIR" commit --only -m "memory(L0): delete identical CORE.md proposal" -- proposals/CORE.md
+          release_lock
+          "$BIN_DIR/memory-sync"
+        fi
+        echo "Deleted proposal CORE.md."
+      fi
+      exit 0
+    fi
+
+    echo "=== Proposal: proposals/CORE.md -> CORE.md ==="
+    show_diff "$MEM_DIR/CORE.md" "$TMP_SNAP" "CORE.md" "proposals/CORE.md"
+    echo ""
+    ans="$(confirm_tty "Approve and apply to CORE.md? [y/N/d(elete proposal)] ")"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      install_core_from_snapshot "$TMP_SNAP"
+      rm -f "$prop"
+      # Commit ONLY CORE.md and the removed proposal (if tracked in git)
+      if git -C "$MEM_DIR" ls-files --error-unmatch proposals/CORE.md >/dev/null 2>&1; then
+        git -C "$MEM_DIR" commit --only -m "memory(L0): approve CORE.md proposal" -- CORE.md proposals/CORE.md
+      else
+        git -C "$MEM_DIR" commit --only -m "memory(L0): approve CORE.md proposal" -- CORE.md
+      fi
+      release_lock
+      "$BIN_DIR/memory-sync"
+      echo "Approved, locked, and synced CORE.md."
+    elif [[ "$ans" =~ ^[Dd]$ ]]; then
+      rm -f "$prop"
+      if git -C "$MEM_DIR" ls-files --error-unmatch proposals/CORE.md >/dev/null 2>&1; then
+        git -C "$MEM_DIR" commit --only -m "memory(L0): delete rejected CORE.md proposal" -- proposals/CORE.md
+        release_lock
+        "$BIN_DIR/memory-sync"
+      fi
+      echo "Deleted proposal CORE.md."
+    else
+      echo "Kept proposal for later."
+    fi
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+
+BIN_DIR="$HOME/.local/bin"
+CONFIG_DIR="$HOME/.config/ai-memory"
+CONFIG_FILE="$CONFIG_DIR/config"
+AGENTS_LIST="$CONFIG_DIR/agents.list"
+SHARE_DIR="$HOME/.local/share/ai-memory"
+TEMPLATES_DIR="$SHARE_DIR/templates"
+VERSION_FILE="$SHARE_DIR/VERSION"
+
+load_config() {
+  [[ -f "$CONFIG_FILE" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]*}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]*}"}"
+    val="${val#\"}" ; val="${val%\"}"
+    val="${val#\'}" ; val="${val%\'}"
+    case "$key" in
+      AI_MEMORY_DIR)
+        if [[ -z "${AI_MEMORY_DIR:-}" ]]; then AI_MEMORY_DIR="$val"; fi
+        ;;
+      AI_MEMORY_RESOLVER_CMD)
+        if [[ -z "${AI_MEMORY_RESOLVER_CMD:-}" ]]; then export AI_MEMORY_RESOLVER_CMD="$val"; fi
+        ;;
+    esac
+  done < "$CONFIG_FILE"
+}
+
+expand_tilde() {
+  local p="$1"
+  if [[ "$p" == "~" ]]; then
+    printf '%s\n' "$HOME"
+  elif [[ "$p" == "~/"* ]]; then
+    printf '%s\n' "$HOME/${p#\~/}"
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
+display_path() {
+  local p="$1"
+  if [[ "$p" == "$HOME" ]]; then
+    printf '~\n'
+  elif [[ "$p" == "$HOME/"* ]]; then
+    printf '~/%s\n' "${p#"$HOME"/}"
+  else
+    printf '%s\n' "$p"
+  fi
+}
+
+save_config_dir() {
+  local target_disp="$1"
+  mkdir -p "$CONFIG_DIR"
+  local tmp
+  tmp="$(mktemp "$CONFIG_DIR/.tmp.config.XXXXXX")"
+  if [[ -f "$CONFIG_FILE" ]]; then
+    grep -v '^[[:space:]]*AI_MEMORY_DIR=' "$CONFIG_FILE" > "$tmp" || true
+  fi
+  printf 'AI_MEMORY_DIR="%s"\n' "$target_disp" >> "$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$CONFIG_FILE"
+}
+
+copy_if_absent() {
+  local src="$1"
+  local dst="$2"
+  local mode="${3:-644}"
+  if [[ ! -f "$dst" ]]; then
+    mkdir -p "$(dirname "$dst")"
+    cp "$src" "$dst"
+    chmod "$mode" "$dst"
+    echo "Created $dst"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ai-memory init [dir]      Initialize a private memory repository (default: ~/ai-memory)
+                            or attach to an already-cloned repository without overwriting files
+  ai-memory sync [args]     Run memory-sync (inject, scan, commit, rebase/merge, push)
+  ai-memory approve [args]  Run memory-approve (resolve conflicts or approve CORE.md proposals)
+  ai-memory status          Show memory repo status, conflicts, and mounted agents
+  ai-memory version         Show installed ai-memory-cli version
+  ai-memory help            Show this help message
+EOF
+}
+
+cmd_init() {
+  load_config
+  local raw_dir="${1:-${AI_MEMORY_DIR:-$HOME/ai-memory}}"
+  local mem_dir
+  mem_dir="$(expand_tilde "$raw_dir")"
+  local mem_disp
+  mem_disp="$(display_path "$mem_dir")"
+
+  if [[ ! -d "$TEMPLATES_DIR" ]]; then
+    echo "ERROR: templates not found at $TEMPLATES_DIR. Please run install.sh first." >&2
+    exit 1
+  fi
+
+  mkdir -p "$mem_dir/topics" "$mem_dir/journal" "$mem_dir/proposals" "$CONFIG_DIR"
+
+  # Persist custom path if different from default ~/ai-memory (or if config already overrides it)
+  if [[ "$mem_dir" != "$HOME/ai-memory" || -f "$CONFIG_FILE" ]]; then
+    save_config_dir "$mem_disp"
+    export AI_MEMORY_DIR="$mem_dir"
+  fi
+
+  # Initialize agents.list only if absent
+  if [[ ! -f "$AGENTS_LIST" ]]; then
+    copy_if_absent "$TEMPLATES_DIR/agents.list" "$AGENTS_LIST" 644
+  else
+    echo "Keeping existing $AGENTS_LIST"
+  fi
+
+  # Initialize git repo if absent
+  local created_repo=0
+  if [[ ! -d "$mem_dir/.git" ]]; then
+    git -C "$mem_dir" init -b main
+    created_repo=1
+  else
+    echo "Using existing Git repository at $mem_dir"
+  fi
+
+  # Copy skeleton files without overwriting any existing user data
+  if [[ ! -f "$mem_dir/CORE.md" ]]; then
+    python3 - "$TEMPLATES_DIR/CORE.md" "$mem_dir/CORE.md" "$mem_disp" <<'PY'
+import sys
+src, dst, disp = sys.argv[1:4]
+text = open(src, "r", encoding="utf-8").read()
+if disp != "~/ai-memory":
+    text = text.replace("~/ai-memory", disp)
+with open(dst, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
+    chmod 644 "$mem_dir/CORE.md"
+    echo "Created $mem_dir/CORE.md"
+  else
+    echo "Keeping existing $mem_dir/CORE.md"
+  fi
+
+  copy_if_absent "$TEMPLATES_DIR/gitattributes" "$mem_dir/.gitattributes" 644
+  copy_if_absent "$TEMPLATES_DIR/gitignore" "$mem_dir/.gitignore" 644
+  copy_if_absent "$TEMPLATES_DIR/proposals-README.md" "$mem_dir/proposals/README.md" 644
+
+  for tpl in "$TEMPLATES_DIR"/topics/*.md; do
+    [[ -f "$tpl" ]] || continue
+    copy_if_absent "$tpl" "$mem_dir/topics/$(basename "$tpl")" 644
+  done
+
+  # Create initial commit on freshly initialized repo (if git user identity is configured)
+  if (( created_repo == 1 )) && ! git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "$mem_dir" add -A
+    if git -C "$mem_dir" commit -q -m "chore: initialize personal ai-memory repository" 2>/dev/null; then
+      echo "Created initial commit on branch main."
+    else
+      echo "WARN: skipped initial commit (configure git user.name and user.email, then commit manually)." >&2
+    fi
+  fi
+
+  # Lock L0 CORE.md and inject managed blocks into installed agents
+  chmod 444 "$mem_dir/CORE.md"
+  if [[ -x "$BIN_DIR/memory-sync" ]] && git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+    "$BIN_DIR/memory-sync" --inject-only
+  fi
+
+  echo ""
+  echo "Initialized memory repository at: $mem_disp"
+  if ! git -C "$mem_dir" remote get-url origin >/dev/null 2>&1; then
+    echo ""
+    echo "Next steps (keep your memory repository PRIVATE!):"
+    echo "  1. Create a new PRIVATE repository on GitHub / GitLab / Gitee / CNB."
+    echo "  2. Link it and run your first sync:"
+    echo "       git -C \"$mem_dir\" remote add origin <your-private-repo-url>"
+    echo "       ai-memory sync"
+  fi
+  if [[ "$mem_dir" != "$HOME/ai-memory" ]]; then
+    echo ""
+    echo "NOTE: because you chose a custom directory, re-run install.sh --yes from ai-memory-cli"
+    echo "      if you already installed the background daemon before init."
+  fi
+}
+
+cmd_version() {
+  if [[ -f "$VERSION_FILE" ]]; then
+    echo "ai-memory-cli $(cat "$VERSION_FILE")"
+  else
+    echo "ai-memory-cli (unknown version)"
+  fi
+}
+
+case "${1:-help}" in
+  init)
+    shift
+    cmd_init "$@"
+    ;;
+  sync)
+    shift
+    exec "$BIN_DIR/memory-sync" "$@"
+    ;;
+  approve)
+    shift
+    exec "$BIN_DIR/memory-approve" "$@"
+    ;;
+  status)
+    exec "$BIN_DIR/memory-sync" --status
+    ;;
+  version|-v|--version)
+    cmd_version
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "Unknown command: $1" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
