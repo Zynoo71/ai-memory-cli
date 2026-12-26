@@ -59,7 +59,7 @@ Anything you write outside those markers is preserved. Only agents whose parent 
 ### 3. Safety Guardrails
 * **Copy-only installation**: `install.sh` atomically copies scripts to `~/.local/bin/` (never symlinks) and shows a diff prompt on upgrades.
 * **Fail-closed secret & binary scan**: Before every auto-commit, `memory-sync` blocks binary files, invalid UTF-8, device IP addresses, and common secret patterns (vendor tokens, private keys, JWTs, passwords in URLs, and values assigned to names such as `DB_PASSWORD=`, `OPENAI_API_KEY=` or `密码：`) on newly added lines. `memory-approve` runs the same scan before it changes `CORE.md`. Placeholders (`<your-password>`), references (`$DB_PASSWORD`, `~/path`, `https://...`), loopback, network ranges and documentation IPs are allowed.
-* **No silent failures**: a run that does not complete exits non-zero and records why; `ai-memory status` shows the reason and the time of the last complete sync. Blocking problems notify at once, fetch/push failures after 5 in a row. A damaged agent file is reported but does not stop the repository from syncing.
+* **No silent failures**: a run that does not complete exits non-zero and records why; `ai-memory status` shows the reason, the time of the last complete sync, and whether the background job is running. On macOS it also reports when "Allow in the Background" is off, which silently stops the job at the next login; `install.sh` checks this too. Blocking problems notify at once, fetch/push failures after 5 in a row. A damaged agent file is reported but does not stop the repository from syncing.
 * **Isolated rebase**: Syncing with `origin/main` runs inside a throwaway `git worktree` and updates the live repo with `git reset --keep`, so conflict markers never leak into `~/ai-memory` and concurrent agent edits are never clobbered.
 
 ### 4. Smart Conflict Resolution (with Deterministic Guardrails)
@@ -121,7 +121,7 @@ ai-memory init --remote git@github.com:<your-user>/<your-private-memory-repo>.gi
 | `ai-memory approve` | Resolve pending `topics/*.md` conflicts or review `proposals/CORE.md` (same as `memory-approve`) |
 | `ai-memory approve --edit` | Open `CORE.md` in `$EDITOR`, confirm diff, commit, lock, and sync |
 | `ai-memory approve --conflicts` | Only handle pending sync conflicts |
-| `ai-memory status` | Show last sync time and failure reason, L0 protection state, pending conflicts, the state of each agent file (`mounted` / `stale` / `broken` / `pending` / `skip`), and `git status` |
+| `ai-memory status` | Show whether the background job is running, last sync time and failure reason, L0 protection state, pending conflicts, the state of each agent file (`mounted` / `stale` / `broken` / `pending` / `skip`), and `git status` |
 | `ai-memory version` | Print installed version |
 
 *(The direct binaries `memory-sync` and `memory-approve` remain available in `~/.local/bin/`.)*

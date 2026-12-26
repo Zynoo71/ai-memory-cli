@@ -379,3 +379,6 @@ if [[ ! -d "$MEM_DIR/.git" ]]; then
 fi
 
 echo "Install complete."
+if (( NO_DAEMON == 0 )); then
+  "$BIN_DIR/memory-sync" --check-daemon || true
+fi

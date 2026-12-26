@@ -59,7 +59,7 @@
 ### 3. 安全护栏
 * **仅复制安装**：`install.sh` 以原子方式把脚本复制到 `~/.local/bin/`（绝不使用符号链接），升级时会展示 diff 等待确认。
 * **提交前敏感信息与二进制扫描（Fail-Closed）**：每次自动 commit 前都会拦截二进制文件、非法 UTF-8，以及新增行中的设备 IP 和常见密钥（各厂商 Token、私钥、JWT、URL 中的密码，以及 `DB_PASSWORD=`、`OPENAI_API_KEY=`、`密码：` 这类赋值）。`memory-approve` 修改 `CORE.md` 前也会执行同一扫描。占位符（`<your-password>`）、引用（`$DB_PASSWORD`、`~/path`、`https://...`）、回环地址、网段和文档示例 IP 不拦截。
-* **失败可见**：未完成的同步以非零状态退出并记录原因，`ai-memory status` 会显示原因和上次完整同步的时间。阻塞性问题立即通知，拉取或推送连续失败 5 次后通知。单个 Agent 文件损坏只会报告，不影响记忆仓库同步。
+* **失败可见**：未完成的同步以非零状态退出并记录原因，`ai-memory status` 会显示原因、上次完整同步的时间，以及后台服务是否在运行。在 macOS 上，如果“允许在后台”被关闭，服务会在下次登录后悄悄停掉，`status` 和 `install.sh` 都会提示。阻塞性问题立即通知，拉取或推送连续失败 5 次后通知。单个 Agent 文件损坏只会报告，不影响记忆仓库同步。
 * **隔离 worktree 变基**：拉取 `origin/main` 合并时在临时 `git worktree` 中执行 `rebase`，成功后再用 `git reset --keep` 切换 live 分支，避免在 `~/ai-memory` 中留下冲突标记或覆盖 AI 的并发写入。
 
 ### 4. 智能冲突合并（带确定性校验）
@@ -121,7 +121,7 @@ ai-memory init --remote git@github.com:<你的用户名>/<你的私有记忆仓�
 | `ai-memory approve` | 交互式处理待解决的 `topics/*.md` 冲突或审批 `proposals/CORE.md`（等同于 `memory-approve`） |
 | `ai-memory approve --edit` | 用 `$EDITOR` 编辑 `CORE.md`，确认 diff 后提交、加锁并同步 |
 | `ai-memory approve --conflicts` | 仅处理待解决的同步冲突 |
-| `ai-memory status` | 查看上次同步时间与失败原因、L0 保护状态、冲突状态、各 Agent 文件状态（`mounted` / `stale` / `broken` / `pending` / `skip`）与 `git status` |
+| `ai-memory status` | 查看后台服务是否运行、上次同步时间与失败原因、L0 保护状态、冲突状态、各 Agent 文件状态（`mounted` / `stale` / `broken` / `pending` / `skip`）与 `git status` |
 | `ai-memory version` | 查看已安装版本 |
 
 *（`~/.local/bin/` 下的 `memory-sync` 与 `memory-approve` 同样可直接调用。）*

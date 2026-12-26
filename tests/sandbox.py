@@ -8,7 +8,15 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STUB_NOTIFIER = '#!/bin/sh\necho "$@" | tr "\\n" " " >> "$HOME/notifications"; echo >> "$HOME/notifications"\n'
+# osascript also answers the background permission query: 1 is allowed, 2 is switched off.
+STUB_NOTIFIER = '#!/bin/sh\n[ "$1" = "-l" ] && { cat "$HOME/permission" 2>/dev/null || echo 1; exit; }\necho "$@" | tr "\\n" " " >> "$HOME/notifications"; echo >> "$HOME/notifications"\n'
+STUB_LAUNCHCTL = """#!/bin/sh
+case "$1" in
+  print) [ -f "$HOME/loaded" ] ;;
+  bootstrap) touch "$HOME/loaded" ;;
+  bootout) rm -f "$HOME/loaded" ;;
+esac
+"""
 
 
 class SandboxCase(unittest.TestCase):
@@ -25,6 +33,9 @@ class SandboxCase(unittest.TestCase):
         for name in ("osascript", "notify-send"):
             (self.bin / name).write_text(STUB_NOTIFIER)
             (self.bin / name).chmod(0o755)
+        # The scripts put ~/.local/bin ahead of /bin, so the real launchd job is never touched.
+        (self.bin / "launchctl").write_text(STUB_LAUNCHCTL)
+        (self.bin / "launchctl").chmod(0o755)
         gitconfig = self.tmp / "gitconfig"
         gitconfig.write_text("[user]\nname=t\nemail=t@example.invalid\n[init]\ndefaultBranch=main\n")
         self.env = {

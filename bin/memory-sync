@@ -50,6 +50,7 @@ CONFLICT_PAIR_FILE="$STATE_DIR/last-conflict-pair.key"
 LAST_SUCCESS_FILE="$STATE_DIR/last-success"   # epoch of the last complete sync
 FAILURE_FILE="$STATE_DIR/last-failure"        # lines: consecutive count, epoch of the first, latest reason
 NETWORK_ALERT_AFTER=5                         # a laptop often wakes up offline; stay quiet until it persists
+OUTDATED_AFTER=900                            # seconds; the daemon runs every 120
 MODE="${1:-sync}"
 
 mkdir -p "$STATE_DIR"
@@ -1100,8 +1101,48 @@ format_age() {
   fi
 }
 
+# Print the state of the background job.
+# Returns 0 if it keeps running, 1 if the user has to fix it, 2 if it is not installed.
+daemon_state() {
+  local not_installed="not installed (syncs only when you run it)"
+  case "$(uname -s)" in
+    Darwin)
+      local plist="$HOME/Library/LaunchAgents/ai.memory.sync.plist"
+      [[ -f "$plist" ]] || { echo "$not_installed"; return 2; }
+      local loaded=0 permission=""
+      launchctl print "gui/$(id -u)/ai.memory.sync" >/dev/null 2>&1 && loaded=1
+      permission="$(osascript -l JavaScript -e 'function run(argv) {
+        ObjC.import("ServiceManagement");
+        return $.SMAppService.statusForLegacyURL($.NSURL.fileURLWithPath(argv[0]));
+      }' "$plist" 2>/dev/null || true)"
+      # 2 is SMAppServiceStatusRequiresApproval: macOS does not load the job at login
+      if [[ "$permission" == "2" ]]; then
+        local fix="Turn on memory-sync in System Settings > General > Login Items & Extensions"
+        if (( loaded == 1 )); then
+          echo "running, but macOS will NOT start it after the next login. $fix."
+        else
+          echo "NOT RUNNING, blocked by macOS. $fix, then run install.sh again."
+        fi
+        return 1
+      fi
+      (( loaded == 1 )) || { echo "NOT RUNNING. Run install.sh again."; return 1; }
+      ;;
+    Linux)
+      [[ -f "$HOME/.config/systemd/user/ai-memory-sync.timer" ]] || { echo "$not_installed"; return 2; }
+      systemctl --user is-active --quiet ai-memory-sync.timer 2>/dev/null || {
+        echo "NOT RUNNING. Run: systemctl --user enable --now ai-memory-sync.path ai-memory-sync.timer"
+        return 1
+      }
+      ;;
+    *) echo "$not_installed"; return 2 ;;
+  esac
+  echo "running"
+}
+
 show_sync_health() {
-  local last="" count="" since="" reason=""
+  local last="" count="" since="" reason="" daemon="" daemon_rc=0
+  daemon="$(daemon_state)" || daemon_rc=$?
+  echo "Background:    $daemon"
   [[ -f "$LAST_SUCCESS_FILE" ]] && read -r last < "$LAST_SUCCESS_FILE"
   if [[ "$last" =~ ^[0-9]+$ ]]; then
     echo "Last sync:     $(format_age "$last")"
@@ -1111,6 +1152,10 @@ show_sync_health() {
   if [[ -f "$FAILURE_FILE" ]]; then
     { read -r count; read -r since; read -r reason; } < "$FAILURE_FILE" || true
     echo "Sync state:    FAILING (${count}x, first $(format_age "$since")): $reason"
+  elif [[ -z "$last" ]]; then
+    echo "Sync state:    NEVER SYNCED"
+  elif (( daemon_rc != 2 && $(date +%s) - last > OUTDATED_AFTER )); then
+    echo "Sync state:    OUTDATED (the background job should sync every 2 min)"
   else
     echo "Sync state:    OK"
   fi
@@ -1175,6 +1220,14 @@ main() {
 
   if [[ "$MODE" == "--status" ]]; then
     show_status
+    exit 0
+  fi
+
+  # Used by install.sh: say so only when the background job needs fixing
+  if [[ "$MODE" == "--check-daemon" ]]; then
+    local daemon="" daemon_rc=0
+    daemon="$(daemon_state)" || daemon_rc=$?
+    (( daemon_rc != 1 )) || { echo "WARN: background sync is $daemon" >&2; exit 1; }
     exit 0
   fi
 
