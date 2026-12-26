@@ -187,7 +187,7 @@ for cmd in git python3; do
   fi
 done
 
-for req in bin/ai-memory bin/memory-sync bin/memory-approve lib/secret_scan.py templates/CORE.md templates/agents.list templates/gitattributes templates/gitignore templates/proposals-README.md VERSION; do
+for req in bin/ai-memory bin/memory-sync bin/memory-approve lib/secret_scan.py lib/check_memory.py templates/CORE.md templates/agents.list templates/gitattributes templates/gitignore templates/proposals-README.md VERSION; do
   if [[ ! -f "$SRC_DIR/$req" ]]; then
     echo "ERROR: missing required file '$SRC_DIR/$req'." >&2
     exit 1
@@ -197,7 +197,9 @@ done
 bash -n "$SRC_DIR/bin/ai-memory"
 bash -n "$SRC_DIR/bin/memory-sync"
 bash -n "$SRC_DIR/bin/memory-approve"
-python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$SRC_DIR/lib/secret_scan.py"
+for lib in "$SRC_DIR"/lib/*.py; do
+  python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$lib"
+done
 
 # 2. Resolve & optionally persist MEM_DIR
 mkdir -p "$BIN_DIR" "$CONFIG_DIR" "$SHARE_DIR/templates/topics" "$STATE_DIR"
@@ -217,8 +219,10 @@ if [[ -n "$CUSTOM_DIR" ]]; then
 fi
 MEM_DIR="$(expand_tilde "${AI_MEMORY_DIR:-$HOME/ai-memory}")"
 
-# 3. Install standalone local copies of CLI scripts (never symlinks); the scanner goes first because they need it
-install_atomic "$SRC_DIR/lib/secret_scan.py" "$SHARE_DIR/lib/secret_scan.py" 644
+# 3. Install standalone local copies of CLI scripts (never symlinks); lib/ goes first because they need it
+for lib in "$SRC_DIR"/lib/*.py; do
+  install_atomic "$lib" "$SHARE_DIR/lib/$(basename "$lib")" 644
+done
 install_atomic "$SRC_DIR/bin/ai-memory" "$BIN_DIR/ai-memory" 755
 install_atomic "$SRC_DIR/bin/memory-sync" "$BIN_DIR/memory-sync" 755
 install_atomic "$SRC_DIR/bin/memory-approve" "$BIN_DIR/memory-approve" 755

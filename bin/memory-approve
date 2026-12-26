@@ -100,11 +100,10 @@ acquire_lock() {
       LOCK_OWNED=1
       return 0
     fi
-    local stale=0
+    local stale=0 old_pid=""
     if [[ ! -f "$LOCK_DIR/pid" ]]; then
       is_dir_older_than "$LOCK_DIR" 30 && stale=1
     else
-      local old_pid
       old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
       if [[ -n "$old_pid" ]] && ! kill -0 "$old_pid" 2>/dev/null; then
         stale=1
@@ -135,10 +134,19 @@ acquire_lock() {
       tries=$((tries + 1))
       continue
     fi
+    # Another approve waits for a person, so waiting for it here is pointless
+    local holder tty
+    holder="$(ps -o command= -p "${old_pid:-0}" 2>/dev/null || true)"
+    if [[ "$holder" == *memory-approve* ]]; then
+      tty="$(ps -o tty= -p "$old_pid" 2>/dev/null | tr -d ' ' || true)"
+      echo "ERROR: 'ai-memory approve' is already open in another window (${tty:-no terminal}, pid $old_pid)." >&2
+      echo "Answer it there, or press q and then n to close it, and run this again." >&2
+      exit 1
+    fi
     sleep 1
     tries=$((tries + 1))
   done
-  echo "ERROR: could not acquire $LOCK_DIR (another sync is running)." >&2
+  echo "ERROR: a sync has been running for over 10 seconds. Try again shortly, or run 'ai-memory status'." >&2
   exit 1
 }
 
@@ -258,7 +266,9 @@ def page_output(text: str):
         # so Ctrl-C inside less never triggers Python KeyboardInterrupt -> SIGKILL -> broken termios.
         old_sigint = signal.signal(signal.SIGINT, lambda *_: None)
         try:
-            subprocess.run(["less", "-RFX"], input=text, text=True)
+            # Set all three prompt styles, because $LESS may select any of them
+            hint = "Space = next page, q = finish reading and answer"
+            subprocess.run(["less", "-RFX", *(f"-P{style}{hint}" for style in "smM")], input=text, text=True)
             return
         except OSError:
             pass

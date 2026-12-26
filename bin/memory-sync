@@ -1187,6 +1187,14 @@ PY
     echo "Conflicts:     None"
   fi
 
+  local problems
+  problems="$(python3 "$AI_MEMORY_LIB_DIR/check_memory.py" "$MEM_DIR" 2>&1 | grep -c . || true)"
+  if [[ "$problems" == "0" ]]; then
+    echo "Content:       OK"
+  else
+    echo "Content:       $problems problem(s), run 'ai-memory check'"
+  fi
+
   echo "Agents:"
   if [[ -f "$AGENTS_LIST" ]]; then
     run_injector check

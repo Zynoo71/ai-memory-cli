@@ -24,7 +24,7 @@ If you use multiple coding agents (Claude Code, Codex, Gemini CLI, OpenCode, etc
 │  install.sh                        │      │  CORE.md          (L0, read-only)  │
 │  bin/{ai-memory,memory-sync,       │      │  .gitattributes   (L0)             │
 │       memory-approve}              │      │  .gitignore       (L0)             │
-│  lib/secret_scan.py                │      │                                    │
+│  lib/{secret_scan,check_memory}.py │      │                                    │
 │  templates/                        │      │  topics/*.md      (L1, long-term)  │
 └─────────────────┬──────────────────┘      │  journal/*.md     (L2, candidates) │
                   │ copies (no symlinks)    │  proposals/       (L0 proposals)   │
@@ -121,6 +121,7 @@ ai-memory init --remote git@github.com:<your-user>/<your-private-memory-repo>.gi
 | `ai-memory approve` | Resolve pending `topics/*.md` conflicts or review `proposals/CORE.md` (same as `memory-approve`) |
 | `ai-memory approve --edit` | Open `CORE.md` in `$EDITOR`, confirm diff, commit, lock, and sync |
 | `ai-memory approve --conflicts` | Only handle pending sync conflicts |
+| `ai-memory check` | Find rules without a date, duplicates, topic files `CORE.md` never routes to (and routes to missing files), machine- or project-specific names, and journal entries older than 30 days. `status` shows the count |
 | `ai-memory status` | Show whether the background job is running, last sync time and failure reason, L0 protection state, pending conflicts, the state of each agent file (`mounted` / `stale` / `broken` / `pending` / `skip`), and `git status` |
 | `ai-memory version` | Print installed version |
 

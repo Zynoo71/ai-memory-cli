@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import unittest
 
@@ -59,6 +60,32 @@ class AgentsAndApproveTest(SandboxCase):
         self.assertEqual(code, 0, out)
         self.assertIn("NOT synced yet", out)
         self.assertIn("- new core rule", (self.mem / "CORE.md").read_text())
+
+    def test_long_diff_tells_how_to_leave_the_pager(self):
+        self.propose("\n".join(f"- new core rule {n}" for n in range(60)))
+        code, out = self.approve("y", term="xterm-256color", before=[("q = finish reading and answer", "q")])
+        self.assertEqual(code, 0, out)
+        self.assertIn("- new core rule 59", self.claude.read_text())
+
+    def test_second_approve_points_at_the_open_one(self):
+        self.propose("- new core rule")
+        first = subprocess.Popen(["bash", "-c", "exec -a memory-approve sleep 60"])
+        self.addCleanup(first.wait)
+        self.addCleanup(first.kill)
+        (self.state / "sync.lock").mkdir()
+        (self.state / "sync.lock/pid").write_text(f"{first.pid}\n")
+        r = self.run_cmd([str(self.bin / "ai-memory"), "approve"])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already open in another window", r.stderr)
+        self.assertIn(f"pid {first.pid}", r.stderr)
+
+    def test_status_and_check_report_content_problems(self):
+        self.assertIn("Content:       OK", self.status())
+        self.append("- undated rule")
+        self.assertIn("Content:       1 problem(s)", self.status())
+        r = self.run_cmd([str(self.bin / "ai-memory"), "check"])
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stdout, r"topics/notes\.md:\d+: no \[YYYY-MM-DD\]")
 
     def test_approve_refuses_secret(self):
         self.propose("- server 192.168.1.20")

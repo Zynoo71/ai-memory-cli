@@ -94,6 +94,7 @@ Usage:
                             Bind or update the origin remote of your memory repo and sync
   ai-memory sync [args]     Run memory-sync (inject, scan, commit, rebase/merge, push)
   ai-memory approve [args]  Run memory-approve (resolve conflicts or approve CORE.md proposals)
+  ai-memory check           Find undated, duplicate, unrouted or machine-specific rules, and old journal entries
   ai-memory status          Show memory repo status, conflicts, and mounted agents
   ai-memory version         Show installed ai-memory-cli version
   ai-memory help            Show this help message
@@ -307,6 +308,17 @@ cmd_link() {
   fi
 }
 
+cmd_check() {
+  load_config
+  local mem_dir
+  mem_dir="$(expand_tilde "${AI_MEMORY_DIR:-$HOME/ai-memory}")"
+  if PYTHONDONTWRITEBYTECODE=1 python3 "$SHARE_DIR/lib/check_memory.py" "$mem_dir"; then
+    echo "No problems found."
+  else
+    exit 1
+  fi
+}
+
 cmd_version() {
   if [[ -f "$VERSION_FILE" ]]; then
     echo "ai-memory-cli $(cat "$VERSION_FILE")"
@@ -331,6 +343,9 @@ case "${1:-help}" in
   approve)
     shift
     exec "$BIN_DIR/memory-approve" "$@"
+    ;;
+  check)
+    cmd_check
     ;;
   status)
     exec "$BIN_DIR/memory-sync" --status

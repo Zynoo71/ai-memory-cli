@@ -24,7 +24,7 @@
 │  install.sh                        │      │  CORE.md          （L0，只读保护）  │
 │  bin/{ai-memory,memory-sync,       │      │  .gitattributes   （L0）           │
 │       memory-approve}              │      │  .gitignore       （L0）           │
-│  lib/secret_scan.py                │      │                                    │
+│  lib/{secret_scan,check_memory}.py │      │                                    │
 │  templates/                        │      │  topics/*.md      （L1，长期主题）  │
 └─────────────────┬──────────────────┘      │  journal/*.md     （L2，候选日志）  │
                   │ 原子复制（非软链）        │  proposals/       （L0 修改提案）   │
@@ -121,6 +121,7 @@ ai-memory init --remote git@github.com:<你的用户名>/<你的私有记忆仓�
 | `ai-memory approve` | 交互式处理待解决的 `topics/*.md` 冲突或审批 `proposals/CORE.md`（等同于 `memory-approve`） |
 | `ai-memory approve --edit` | 用 `$EDITOR` 编辑 `CORE.md`，确认 diff 后提交、加锁并同步 |
 | `ai-memory approve --conflicts` | 仅处理待解决的同步冲突 |
+| `ai-memory check` | 检查没有日期的规则、重复规则、`CORE.md` 没有指向的主题文件（以及指向不存在文件的路由）、只适用于单台机器或单个项目的名称、超过 30 天的 journal 条目。`status` 会显示问题数量 |
 | `ai-memory status` | 查看后台服务是否运行、上次同步时间与失败原因、L0 保护状态、冲突状态、各 Agent 文件状态（`mounted` / `stale` / `broken` / `pending` / `skip`）与 `git status` |
 | `ai-memory version` | 查看已安装版本 |
 

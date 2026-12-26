@@ -1,7 +1,9 @@
 """A throwaway HOME with the CLI installed, a memory repo and a bare remote. Never touches the real machine."""
 import os
 import pty
+import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -66,15 +68,25 @@ class SandboxCase(unittest.TestCase):
     def status(self):
         return self.run_ok([str(self.bin / "ai-memory"), "status"])
 
-    def approve(self, answer):
-        """Run `ai-memory approve` on a pseudo terminal, since it reads the answer from /dev/tty."""
+    def approve(self, answer, term="dumb", before=()):
+        """Run `ai-memory approve` on a pseudo terminal, since it reads the answer from /dev/tty.
+
+        `before` holds (text to wait for, keys to send) pairs that come ahead of the answer.
+        """
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(self.tmp)
-            os.execve(str(self.bin / "ai-memory"), ["ai-memory", "approve"], {**self.env, "TERM": "dumb"})
-        os.write(fd, (answer + "\n").encode())
+            os.execve(str(self.bin / "ai-memory"), ["ai-memory", "approve"], {**self.env, "TERM": term})
+        steps = [*before, ("Approve and apply", answer + "\n")]
         out = b""
+        searched = 0
         while True:
+            if steps and steps[0][0].encode() in out[searched:]:
+                searched = len(out)
+                os.write(fd, steps.pop(0)[1].encode())
+            if not select.select([fd], [], [], 30)[0]:
+                os.kill(pid, signal.SIGKILL)
+                break
             try:
                 chunk = os.read(fd, 65536)
             except OSError:
