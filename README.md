@@ -24,6 +24,7 @@ If you use multiple coding agents (Claude Code, Codex, Gemini CLI, OpenCode, etc
 │  install.sh                        │      │  CORE.md          (L0, read-only)  │
 │  bin/{ai-memory,memory-sync,       │      │  .gitattributes   (L0)             │
 │       memory-approve}              │      │  .gitignore       (L0)             │
+│  lib/secret_scan.py                │      │                                    │
 │  templates/                        │      │  topics/*.md      (L1, long-term)  │
 └─────────────────┬──────────────────┘      │  journal/*.md     (L2, candidates) │
                   │ copies (no symlinks)    │  proposals/       (L0 proposals)   │
@@ -57,7 +58,8 @@ Anything you write outside those markers is preserved. Only agents whose parent 
 
 ### 3. Safety Guardrails
 * **Copy-only installation**: `install.sh` atomically copies scripts to `~/.local/bin/` (never symlinks) and shows a diff prompt on upgrades.
-* **Fail-closed secret & binary scan**: Before every auto-commit, `memory-sync` blocks binary files, invalid UTF-8, and common secret patterns (GitHub/OpenAI/Anthropic/Google/AWS/Slack tokens, private keys, JWTs, assigned passwords/keys) on newly added lines.
+* **Fail-closed secret & binary scan**: Before every auto-commit, `memory-sync` blocks binary files, invalid UTF-8, device IP addresses, and common secret patterns (vendor tokens, private keys, JWTs, passwords in URLs, and values assigned to names such as `DB_PASSWORD=`, `OPENAI_API_KEY=` or `密码：`) on newly added lines. `memory-approve` runs the same scan before it changes `CORE.md`. Placeholders (`<your-password>`), references (`$DB_PASSWORD`, `~/path`, `https://...`), loopback, network ranges and documentation IPs are allowed.
+* **No silent failures**: a run that does not complete exits non-zero and records why; `ai-memory status` shows the reason and the time of the last complete sync. Blocking problems notify at once, fetch/push failures after 5 in a row. A damaged agent file is reported but does not stop the repository from syncing.
 * **Isolated rebase**: Syncing with `origin/main` runs inside a throwaway `git worktree` and updates the live repo with `git reset --keep`, so conflict markers never leak into `~/ai-memory` and concurrent agent edits are never clobbered.
 
 ### 4. Smart Conflict Resolution (with Deterministic Guardrails)
@@ -119,7 +121,7 @@ ai-memory init --remote git@github.com:<your-user>/<your-private-memory-repo>.gi
 | `ai-memory approve` | Resolve pending `topics/*.md` conflicts or review `proposals/CORE.md` (same as `memory-approve`) |
 | `ai-memory approve --edit` | Open `CORE.md` in `$EDITOR`, confirm diff, commit, lock, and sync |
 | `ai-memory approve --conflicts` | Only handle pending sync conflicts |
-| `ai-memory status` | Show repo path, L0 protection state, pending conflicts, mounted agents, and `git status` |
+| `ai-memory status` | Show last sync time and failure reason, L0 protection state, pending conflicts, the state of each agent file (`mounted` / `stale` / `broken` / `pending` / `skip`), and `git status` |
 | `ai-memory version` | Print installed version |
 
 *(The direct binaries `memory-sync` and `memory-approve` remain available in `~/.local/bin/`.)*
@@ -166,6 +168,13 @@ cd ~/Code/ai-memory-cli
 ./install.sh --uninstall
 ```
 This stops the daemon and removes `~/.local/bin/{ai-memory,memory-sync,memory-approve}` and `~/.local/share/ai-memory`. Your memory repository (`~/ai-memory`) and `~/.config/ai-memory/agents.list` are **kept intact**.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+Each sync test installs the CLI into a throwaway `HOME` with a local bare remote. The tests never touch your real memory repository or daemon, and never call a model.
 
 ## FAQ
 

@@ -8,6 +8,8 @@ CONFIG_DIR="$HOME/.config/ai-memory"
 CONFIG_FILE="$CONFIG_DIR/config"
 AGENTS_LIST="$CONFIG_DIR/agents.list"
 STATE_DIR="$HOME/.local/state/ai-memory"
+export AI_MEMORY_LIB_DIR="$HOME/.local/share/ai-memory/lib"
+export PYTHONDONTWRITEBYTECODE=1
 
 load_config() {
   [[ -f "$CONFIG_FILE" ]] || return 0
@@ -45,6 +47,9 @@ ALERT_STATE_FILE="$STATE_DIR/last-alert.key"
 CONFLICT_DIR="$STATE_DIR/conflicts"
 CONFLICT_STATE_FILE="$CONFLICT_DIR/state.json"
 CONFLICT_PAIR_FILE="$STATE_DIR/last-conflict-pair.key"
+LAST_SUCCESS_FILE="$STATE_DIR/last-success"   # epoch of the last complete sync
+FAILURE_FILE="$STATE_DIR/last-failure"        # lines: consecutive count, epoch of the first, latest reason
+NETWORK_ALERT_AFTER=5                         # a laptop often wakes up offline; stay quiet until it persists
 MODE="${1:-sync}"
 
 mkdir -p "$STATE_DIR"
@@ -53,8 +58,14 @@ chmod 700 "$STATE_DIR" 2>/dev/null || true
 LOCK_OWNED=0
 TMP_WT_ROOT=""
 RESOLVE_STEP_SUMMARY=""
+FAILURE_RECORDED=0
+FAILURE_COUNT=0
 
 cleanup() {
+  local rc=$?
+  if (( rc != 0 && LOCK_OWNED == 1 && FAILURE_RECORDED == 0 )); then
+    report_retryable "unexpected-exit" "sync stopped unexpectedly (exit code $rc); see $STATE_DIR"
+  fi
   if [[ -n "${TMP_WT_ROOT:-}" ]]; then
     if [[ -d "$TMP_WT_ROOT/wt" ]]; then
       git -C "$MEM_DIR" worktree remove --force "$TMP_WT_ROOT/wt" >/dev/null 2>&1 || true
@@ -110,13 +121,54 @@ notify_alert() {
   local key="$1"
   local title="$2"
   local message="$3"
+  if [[ "$MODE" == "--status" ]]; then
+    printf '%s: %s\n' "$title" "$message" >&2
+    return 0
+  fi
   log "[ALERT] $title: $message" >&2
-  local prev_key=""
-  [[ -f "$ALERT_STATE_FILE" ]] && prev_key="$(cat "$ALERT_STATE_FILE" 2>/dev/null || true)"
-  if [[ "$prev_key" != "$key" ]]; then
-    printf '%s\n' "$key" > "$ALERT_STATE_FILE"
+  record_failure "$title: $message"
+  # One notification per problem until the next good sync, even when several problems overlap
+  if ! grep -qxF -- "$key" "$ALERT_STATE_FILE" 2>/dev/null; then
+    printf '%s\n' "$key" >> "$ALERT_STATE_FILE"
     send_desktop_notification "$title" "$message"
   fi
+}
+
+# Remember why this run failed so that --status can show it. Counts each run once.
+record_failure() {
+  local reason="$1"
+  local since=""
+  if (( FAILURE_RECORDED == 0 )); then
+    if [[ -f "$FAILURE_FILE" ]]; then
+      { read -r FAILURE_COUNT; read -r since; } < "$FAILURE_FILE" || true
+    fi
+    [[ "$FAILURE_COUNT" =~ ^[0-9]+$ ]] || FAILURE_COUNT=0
+    FAILURE_COUNT=$((FAILURE_COUNT + 1))
+    FAILURE_RECORDED=1
+  elif [[ -f "$FAILURE_FILE" ]]; then
+    since="$(sed -n '2p' "$FAILURE_FILE")"
+  fi
+  [[ "$since" =~ ^[0-9]+$ ]] || since="$(date +%s)"
+  printf '%s\n%s\n%s\n' "$FAILURE_COUNT" "$since" "$reason" > "$FAILURE_FILE"
+}
+
+# For failures that usually clear up by themselves: log now, notify only when they keep repeating.
+report_retryable() {
+  local key="$1"
+  local message="$2"
+  record_failure "$message"
+  if (( FAILURE_COUNT >= NETWORK_ALERT_AFTER )); then
+    notify_alert "$key" "ai-memory sync keeps failing" "$message"
+  else
+    log "[WARN] $message"
+  fi
+}
+
+# First useful line of git's stderr; the full text goes to the log.
+git_error_line() {
+  local err="$1"
+  printf '%s\n' "$err" >> "$LOG_FILE"
+  printf '%s\n' "$err" | grep -v -e '^To ' -e '^[[:space:]]*$' | head -n 1 | cut -c 1-160 || true
 }
 
 clear_alert_state() {
@@ -238,22 +290,12 @@ check_repo_state() {
 scan_staged_secrets() {
   local findings
   if ! findings="$(python3 - "$MEM_DIR" <<'PY'
-import re, subprocess, sys
+import os, re, subprocess, sys
+
+sys.path.insert(0, os.environ["AI_MEMORY_LIB_DIR"])
+from secret_scan import find_in_line
 
 mem_dir = sys.argv[1]
-patterns = [
-    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("api-sk-token", re.compile(r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("assigned-secret", re.compile(
-        r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]?([^\s'\"\x60]{12,})['\"]?"
-    )),
-]
-placeholder_re = re.compile(r"(?i)(?:your[_-]|example|placeholder|redacted|changeme|\*{4,}|x{6,}|<[^>]+>|\$\{[^}]+\})")
 
 # 1. Fail-closed UTF-8 & binary check on every staged Added/Modified file (--no-renames catches renames as A)
 staged_files = subprocess.check_output(
@@ -301,15 +343,9 @@ for raw_line in diff_bytes.split(b"\n"):
         continue
     if line.startswith("+"):
         content = line[1:]
-        for label, rx in patterns:
-            m = rx.search(content)
-            if not m:
-                continue
-            val = m.group(1) if m.lastindex else m.group(0)
-            if placeholder_re.search(val):
-                continue
+        label = find_in_line(content)
+        if label:
             hits.append(f"{cur_file}:{cur_line} ({label})")
-            break
         cur_line += 1
 
 if hits:
@@ -318,7 +354,7 @@ if hits:
 PY
   )"; then
     git -C "$MEM_DIR" reset -q HEAD -- topics journal proposals >/dev/null 2>&1 || true
-    notify_alert "secret:$findings" "ai-memory secret/binary blocked" "Blocked before commit: $findings"
+    notify_alert "secret:$findings" "ai-memory secret/binary blocked" "Blocked before commit: ${findings:-the scanner itself failed, see launchd.err.log}"
     return 1
   fi
 }
@@ -394,24 +430,14 @@ resolve_rebase_step() {
   step_summary="$(python3 - "$wt_dir" "$CONFLICT_DIR" "$before_head" "$remote_head" 2>>"$LOG_FILE" <<'PY'
 import json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile
 
+sys.path.insert(0, os.environ["AI_MEMORY_LIB_DIR"])
+from secret_scan import find_in_text
+
 wt_dir, conflict_dir, before_head, remote_head = sys.argv[1:5]
 pair_key = f"{before_head}:{remote_head}"
 
 ALLOWED_TOPIC_RE = re.compile(r"^topics/[A-Za-z0-9._-]+\.md$")
 CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}|>{7}|={7}\s*$)", re.MULTILINE)
-SECRET_PATTERNS = [
-    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-    ("api-sk-token", re.compile(r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b")),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("slack-token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
-    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("assigned-secret", re.compile(
-        r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*['\"]?([^\s'\"\x60]{12,})['\"]?"
-    )),
-]
-PLACEHOLDER_RE = re.compile(r"(?i)(?:your[_-]|example|placeholder|redacted|changeme|\*{4,}|x{6,}|<[^>]+>|\$\{[^}]+\})")
 SCHEMA_JSON = json.dumps({
     "type": "object",
     "properties": {
@@ -443,19 +469,6 @@ def git_merge_base():
         text=True,
     )
     return proc.stdout.strip() if proc.returncode == 0 else ""
-
-
-def scan_text_secrets(text: str):
-    for lineno, line in enumerate(text.split("\n"), 1):
-        for label, rx in SECRET_PATTERNS:
-            m = rx.search(line)
-            if not m:
-                continue
-            val = m.group(1) if m.lastindex else m.group(0)
-            if PLACEHOLDER_RE.search(val):
-                continue
-            return f"line {lineno} ({label})"
-    return None
 
 
 def safe_blob_name(idx: int, rel: str) -> str:
@@ -817,7 +830,7 @@ def validate_merged(merged: str, base_txt: str, remote_txt: str, local_txt: str)
     if resurrected:
         return f"merged output resurrected {len(resurrected)} deleted line(s)"
 
-    secret_hit = scan_text_secrets(merged)
+    secret_hit = find_in_text(merged)
     if secret_hit:
         return f"merged output blocked by secret scan ({secret_hit})"
     return None
@@ -963,16 +976,13 @@ PY
   return "$rc"
 }
 
-inject_agents() {
-  if [[ ! -f "$AGENTS_LIST" ]]; then
-    notify_alert "missing-agents-list" "ai-memory config missing" "Missing $AGENTS_LIST. Run 'ai-memory init' or reinstall via install.sh."
-    return 1
-  fi
-  local inj_out
-  if ! inj_out="$(python3 - "$MEM_DIR/CORE.md" "$AGENTS_LIST" 2>>"$LOG_FILE" <<'PY'
+# With "check" as the argument, print the state of each agent file and change nothing.
+run_injector() {
+  python3 - "$MEM_DIR/CORE.md" "$AGENTS_LIST" "${1:-inject}" <<'PY'
 import os, sys, tempfile
 
-core_path, list_path = sys.argv[1], sys.argv[2]
+core_path, list_path, mode_arg = sys.argv[1:4]
+check_only = mode_arg == "check"
 START = "<!-- AI-MEMORY:START (auto-synced from ~/ai-memory/CORE.md — DO NOT EDIT THIS BLOCK) -->"
 END = "<!-- AI-MEMORY:END -->"
 
@@ -985,6 +995,12 @@ updated = []
 errors = []
 seen_realpaths = set()
 
+
+def report(state, entry):
+    if check_only:
+        print(f"  {'[' + state + ']':<11} {entry}")
+
+
 with open(list_path, "r", encoding="utf-8") as fh:
     for raw in fh:
         entry = raw.strip()
@@ -993,15 +1009,18 @@ with open(list_path, "r", encoding="utf-8") as fh:
         target = os.path.expanduser(entry)
         parent = os.path.dirname(target)
         if not os.path.isdir(parent):
+            report("skip", f"{entry} (agent not installed)")
             continue
 
         real_target = os.path.realpath(target)
         if real_target in seen_realpaths:
+            report("skip", f"{entry} (same file as an entry above)")
             continue
         seen_realpaths.add(real_target)
 
         real_parent = os.path.dirname(real_target)
         if not os.path.isdir(real_parent):
+            report("skip", f"{entry} (broken symlink)")
             continue
 
         existing = ""
@@ -1015,7 +1034,8 @@ with open(list_path, "r", encoding="utf-8") as fh:
         e_idx = existing.find(END)
 
         if (s_idx != -1) != (e_idx != -1) or (s_idx != -1 and e_idx < s_idx):
-            errors.append(f"corrupted markers in {entry}")
+            report("broken", f"{entry} (AI-MEMORY:START/END markers damaged)")
+            errors.append(f"AI-MEMORY:START/END markers damaged in {entry}")
             continue
 
         if s_idx != -1:
@@ -1026,6 +1046,10 @@ with open(list_path, "r", encoding="utf-8") as fh:
 
         rendered = rendered.rstrip() + "\n"
         if rendered == existing:
+            report("mounted", entry)
+            continue
+        if check_only:
+            report("stale" if s_idx != -1 else "pending", entry)
             continue
 
         fd, tmp_path = tempfile.mkstemp(dir=real_parent, prefix=".ai-memory-tmp-")
@@ -1040,15 +1064,26 @@ with open(list_path, "r", encoding="utf-8") as fh:
             raise
         updated.append(entry)
 
+if check_only:
+    sys.exit(0)
 if errors:
-    sys.stderr.write("; ".join(errors) + "\n")
+    if updated:
+        sys.stderr.write("injected: " + ", ".join(updated) + "\n")
+    print("; ".join(errors))
     sys.exit(1)
-
 if updated:
     print("injected: " + ", ".join(updated))
 PY
-  )"; then
-    notify_alert "inject-error" "ai-memory injection failed" "Corrupted START/END marker in an agent entry file. Check sync.log."
+}
+
+inject_agents() {
+  if [[ ! -f "$AGENTS_LIST" ]]; then
+    notify_alert "missing-agents-list" "ai-memory config missing" "Missing $AGENTS_LIST. Run 'ai-memory init' or reinstall via install.sh."
+    return 1
+  fi
+  local inj_out
+  if ! inj_out="$(run_injector 2>>"$LOG_FILE")"; then
+    notify_alert "inject-error" "ai-memory injection failed" "${inj_out:-injector crashed, see sync.log}"
     return 1
   fi
   if [[ -n "$inj_out" ]]; then
@@ -1056,9 +1091,35 @@ PY
   fi
 }
 
+format_age() {
+  local secs=$(( $(date +%s) - $1 ))
+  if (( secs < 120 )); then echo "${secs}s ago"
+  elif (( secs < 7200 )); then echo "$((secs / 60)) min ago"
+  elif (( secs < 172800 )); then echo "$((secs / 3600)) h ago"
+  else echo "$((secs / 86400)) days ago"
+  fi
+}
+
+show_sync_health() {
+  local last="" count="" since="" reason=""
+  [[ -f "$LAST_SUCCESS_FILE" ]] && read -r last < "$LAST_SUCCESS_FILE"
+  if [[ "$last" =~ ^[0-9]+$ ]]; then
+    echo "Last sync:     $(format_age "$last")"
+  else
+    echo "Last sync:     none recorded"
+  fi
+  if [[ -f "$FAILURE_FILE" ]]; then
+    { read -r count; read -r since; read -r reason; } < "$FAILURE_FILE" || true
+    echo "Sync state:    FAILING (${count}x, first $(format_age "$since")): $reason"
+  else
+    echo "Sync state:    OK"
+  fi
+}
+
 show_status() {
   echo "Memory repo:   $MEM_DIR"
   echo "Agents list:   $AGENTS_LIST"
+  show_sync_health
   if check_repo_state; then
     echo "Protected L0:  OK (clean vs HEAD)"
   else
@@ -1071,7 +1132,7 @@ show_status() {
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
-    print(f"PENDING ({d.get('status')}): {d.get('summary')} — run `memory-approve` (report: ~/.local/state/ai-memory/conflicts/report.md)")
+    print(f"PENDING ({d.get('status')}): {d.get('summary')} — run `ai-memory approve` (report: ~/.local/state/ai-memory/conflicts/report.md)")
 except Exception:
     print("PENDING (corrupted state.json)")
 PY
@@ -1083,17 +1144,7 @@ PY
 
   echo "Agents:"
   if [[ -f "$AGENTS_LIST" ]]; then
-    while IFS= read -r entry || [[ -n "$entry" ]]; do
-      [[ -z "$entry" || "$entry" =~ ^[[:space:]]*# ]] && continue
-      local expanded="${entry/#\~/$HOME}"
-      if [[ ! -d "$(dirname "$expanded")" ]]; then
-        echo "  [skip]      $entry (agent not installed)"
-      elif [[ -f "$expanded" ]] && grep -q "AI-MEMORY:START" "$expanded"; then
-        echo "  [mounted]   $entry"
-      else
-        echo "  [pending]   $entry"
-      fi
-    done < "$AGENTS_LIST"
+    run_injector check
   else
     echo "  (missing $AGENTS_LIST)"
   fi
@@ -1129,9 +1180,12 @@ main() {
 
   acquire_lock
   check_repo_state
-  inject_agents
+  # A damaged agent file must not stop the memory repo itself from syncing.
+  local inject_ok=1
+  inject_agents || inject_ok=0
 
   if [[ "$MODE" == "--inject-only" ]]; then
+    (( inject_ok == 1 )) || exit 1
     clear_alert_state
     exit 0
   fi
@@ -1157,9 +1211,10 @@ main() {
     before_head="$(git -C "$MEM_DIR" rev-parse HEAD)"
     before_core_sha="$(git -C "$MEM_DIR" rev-parse HEAD:CORE.md 2>/dev/null || true)"
 
-    if ! git -C "$MEM_DIR" fetch -q origin 2>/dev/null; then
-      log "[WARN] remote fetch skipped (offline or unreachable)"
-      exit 0
+    local git_err
+    if ! git_err="$(git -C "$MEM_DIR" fetch -q origin 2>&1)"; then
+      report_retryable "fetch-failed" "fetch from origin failed: $(git_error_line "$git_err")"
+      exit 1
     fi
 
     if git -C "$MEM_DIR" rev-parse --verify origin/main >/dev/null 2>&1; then
@@ -1175,6 +1230,7 @@ main() {
           if [[ -t 1 ]]; then
             log "[WARN] pending conflict; run memory-approve to resolve"
           fi
+          record_failure "pending conflict; run ai-memory approve"
           exit 1
         fi
 
@@ -1296,7 +1352,7 @@ main() {
           diff_stat="$(git -C "$MEM_DIR" diff --stat "$before_head..HEAD" -- CORE.md | tail -n 1 | tr -s ' ')"
           log "CORE.md updated from remote ($diff_stat)"
           send_desktop_notification "ai-memory CORE.md updated" "Synced remote CORE.md change: $diff_stat"
-          inject_agents
+          inject_agents || inject_ok=0
         fi
         log "pulled remote updates ($before_head -> $(git -C "$MEM_DIR" rev-parse --short HEAD))"
       else
@@ -1305,21 +1361,28 @@ main() {
       fi
 
       if ! git -C "$MEM_DIR" merge-base --is-ancestor HEAD origin/main 2>/dev/null; then
-        if git -C "$MEM_DIR" push -q origin main 2>>"$LOG_FILE"; then
+        if git_err="$(git -C "$MEM_DIR" push -q origin main 2>&1)"; then
           log "pushed memory updates to origin/main"
         else
-          log "[WARN] push to origin/main failed; will retry next cycle"
-          exit 0
+          report_retryable "push-failed" "push to origin/main failed: $(git_error_line "$git_err")"
+          exit 1
         fi
       fi
     else
-      if git -C "$MEM_DIR" push -q -u origin main 2>>"$LOG_FILE"; then
+      if git_err="$(git -C "$MEM_DIR" push -q -u origin main 2>&1)"; then
         log "initial push to origin/main succeeded"
+      else
+        report_retryable "push-failed" "initial push to origin/main failed: $(git_error_line "$git_err")"
+        exit 1
       fi
     fi
   fi
 
-  clear_alert_state
+  date +%s > "$LAST_SUCCESS_FILE"
+  if (( inject_ok == 1 )); then
+    rm -f "$FAILURE_FILE"
+    clear_alert_state
+  fi
 }
 
 main "$@"

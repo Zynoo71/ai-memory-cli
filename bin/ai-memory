@@ -243,7 +243,7 @@ PY
   chmod 444 "$mem_dir/CORE.md"
   if [[ -x "$BIN_DIR/memory-sync" ]] && git -C "$mem_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
     if [[ -n "$remote_url" ]]; then
-      "$BIN_DIR/memory-sync"
+      "$BIN_DIR/memory-sync" || echo "WARN: first sync did not finish. Run 'ai-memory status' to see why." >&2
     else
       "$BIN_DIR/memory-sync" --inject-only
     fi
